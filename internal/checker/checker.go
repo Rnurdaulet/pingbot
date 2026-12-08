@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Rnurdaulet/pingbot/internal/config"
+	"github.com/Rnurdaulet/pingbot/internal/redact"
 )
 
 type Status int
@@ -34,7 +35,9 @@ type Checker struct {
 }
 
 func New() *Checker {
-	client := &http.Client{Timeout: 30 * time.Second}
+	// No client timeout: each request is bounded by the target's own timeout
+	// via its context, so timeouts above 30s work.
+	client := &http.Client{}
 	return &Checker{
 		client:     client,
 		noRedirect: clientWithoutRedirects(client),
@@ -73,7 +76,7 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 
 	req, err := http.NewRequestWithContext(ctx, t.Method, t.URL, body)
 	if err != nil {
-		return Result{Status: Fail, Err: fmt.Sprintf("build request: %v", err)}
+		return Result{Status: Fail, Err: "build request: " + redact.Error(err)}
 	}
 	for k, v := range t.Headers {
 		req.Header.Set(k, v)
@@ -83,7 +86,8 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 	resp, err := c.clientFor(t).Do(req)
 	latency := time.Since(start)
 	if err != nil {
-		return Result{Status: Fail, Latency: latency, Err: err.Error()}
+		// net/http errors embed the full URL; keep query tokens out of alerts and the DB.
+		return Result{Status: Fail, Latency: latency, Err: redact.Error(err)}
 	}
 	defer resp.Body.Close()
 	// Drain so the connection can be reused.

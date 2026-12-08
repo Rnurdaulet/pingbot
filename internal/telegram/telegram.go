@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rnurdaulet/pingbot/internal/redact"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 )
 
@@ -141,7 +142,7 @@ func (c *Client) postJSON(method string, payload any) error {
 		status, respBody, reqErr := c.doPost(apiURL, body)
 		switch {
 		case reqErr != nil:
-			lastErr = fmt.Errorf("telegram %s: %w", method, reqErr)
+			lastErr = fmt.Errorf("telegram %s: %s", method, redact.Error(reqErr))
 		case status != http.StatusOK:
 			lastErr = fmt.Errorf("telegram %s status %d: %s", method, status, respBody)
 		default:
@@ -239,12 +240,13 @@ func (c *Client) GetUpdates(ctx context.Context, offset, timeoutSec int) ([]Upda
 	apiURL := fmt.Sprintf("%s/bot%s/getUpdates?%s", c.apiBase(), c.token, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, redact.Wrap(err)
 	}
 
 	resp, err := c.long.Do(req)
 	if err != nil {
-		return nil, err
+		// The request URL carries the bot token.
+		return nil, redact.Wrap(err)
 	}
 	defer resp.Body.Close()
 

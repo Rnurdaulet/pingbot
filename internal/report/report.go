@@ -2,13 +2,13 @@ package report
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Rnurdaulet/pingbot/internal/config"
+	"github.com/Rnurdaulet/pingbot/internal/redact"
 	"github.com/Rnurdaulet/pingbot/internal/store"
 )
 
@@ -232,29 +232,8 @@ func FormatInfo(cfg *config.Config) string {
 	return b.String()
 }
 
-func RedactURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" {
-		return "***"
-	}
-	if u.User != nil {
-		u.User = url.UserPassword("***", "***")
-	}
-	// Drop query/fragment — often contains tokens.
-	u.RawQuery = ""
-	u.Fragment = ""
-	if u.Path != "" && u.Path != "/" {
-		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		for i, p := range parts {
-			// Long path segments are often tokens/UUIDs (e.g. healthchecks.io).
-			if len(p) >= 16 {
-				parts[i] = "***"
-			}
-		}
-		u.Path = "/" + strings.Join(parts, "/")
-	}
-	return u.String()
-}
+// RedactURL masks credentials, query and token-like path segments.
+func RedactURL(raw string) string { return redact.URL(raw) }
 
 func RedactHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
