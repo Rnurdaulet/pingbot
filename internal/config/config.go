@@ -236,15 +236,24 @@ var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 // survive. Unset variables become empty and are logged once each.
 func ExpandEnv(s string, lookup func(string) (string, bool)) string {
 	warned := map[string]bool{}
-	return envRef.ReplaceAllStringFunc(s, func(m string) string {
-		name := envRef.FindStringSubmatch(m)[1]
-		v, ok := lookup(name)
-		if !ok && !warned[name] {
-			warned[name] = true
-			slog.Warn("config references an unset environment variable", "name", name)
+	lines := strings.SplitAfter(s, "\n")
+	for i, line := range lines {
+		// Comment lines are left alone: no expansion, no "unset" warnings
+		// for commented-out examples.
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
 		}
-		return v
-	})
+		lines[i] = envRef.ReplaceAllStringFunc(line, func(m string) string {
+			name := envRef.FindStringSubmatch(m)[1]
+			v, ok := lookup(name)
+			if !ok && !warned[name] {
+				warned[name] = true
+				slog.Warn("config references an unset environment variable", "name", name)
+			}
+			return v
+		})
+	}
+	return strings.Join(lines, "")
 }
 
 func (c *Config) applyDefaults() {

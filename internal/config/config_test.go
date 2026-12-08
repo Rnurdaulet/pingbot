@@ -149,10 +149,11 @@ func TestExpandEnvOnlyBraces(t *testing.T) {
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 
 	tests := map[string]string{
-		"Bearer ${TOKEN}":      "Bearer abc",
-		"pa$$word $HOME $1":    "pa$$word $HOME $1",
-		"${MISSING}x":          "x",
-		"${not-a-var} ${TOKEN": "${not-a-var} ${TOKEN",
+		"Bearer ${TOKEN}":                      "Bearer abc",
+		"pa$$word $HOME $1":                    "pa$$word $HOME $1",
+		"${MISSING}x":                          "x",
+		"${not-a-var} ${TOKEN":                 "${not-a-var} ${TOKEN",
+		"a: ${TOKEN}\n  # dsn: ${TOKEN}\nb: 1": "a: abc\n  # dsn: ${TOKEN}\nb: 1",
 	}
 	for in, want := range tests {
 		if got := ExpandEnv(in, lookup); got != want {

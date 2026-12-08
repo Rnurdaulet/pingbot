@@ -117,6 +117,14 @@
     const sec = (Date.now() - new Date(iso).getTime()) / 1000;
     return sec < 5 ? "just now" : dur(sec) + " ago";
   }
+  // "720h0m0s" -> "30d", "6h0m0s" -> "6h", "1m30s" stays.
+  function prettyDur(v) {
+    if (v === null || v === undefined || v === "") return "";
+    let t = String(v).replace(/(\d)m0s$/, "$1m").replace(/(\d)h0m$/, "$1h");
+    const hrs = /^(\d+)h$/.exec(t);
+    if (hrs && +hrs[1] >= 24 && +hrs[1] % 24 === 0) t = +hrs[1] / 24 + "d";
+    return t;
+  }
   function pct(v) { return v === null || v === undefined ? "—" : (v >= 99.995 ? "100" : v.toFixed(2)) + "%"; }
   function ms(v) { return v === null || v === undefined ? "—" : fmtNum.format(v) + " ms"; }
 
@@ -239,7 +247,7 @@
     return h("div", { class: "shell" },
       h("header", { class: "topbar" },
         h("div", { class: "topbar-in" },
-          h("a", { class: "brand", href: "#/" }, h("img", { src: "assets/favicon.svg", alt: "" }), h("span", {}, "pingbot")),
+          h("a", { class: "brand", href: "#/" }, h("img", { src: "assets/favicon.svg", alt: "", width: 22, height: 22 }), h("span", { translate: "no" }, "pingbot")),
           h("nav", { class: "nav", "aria-label": "Main" },
             link("monitors", "#/", "Monitors"),
             link("incidents", "#/incidents", "Incidents"),
@@ -373,7 +381,7 @@
             h("div", { class: "url truncate" }, t.method + " " + t.url)),
           h("div", { class: "bars-cell" }, bars(t.bars, { label: "Last 24 hours" })),
           h("div", { class: "right" }, h("div", {}, pct(t.uptime["24h"])), h("div", { class: "muted small" }, "24h")),
-          h("div", { class: "right lat" }, h("div", {}, t.status === "down" || t.paused ? "—" : ms(t.latency_ms)), h("div", { class: "muted small" }, ago(t.last_check))))))));
+          h("div", { class: "right lat" }, h("div", {}, t.status === "down" || t.paused || t.last_error ? "—" : ms(t.latency_ms)), h("div", { class: "muted small" }, ago(t.last_check))))))));
     }
 
     async function load() {
@@ -486,7 +494,7 @@
             h("p", { class: "sub mono truncate" }, t.method + " " + t.url),
             h("p", { class: "sub small" }, "Every " + t.interval + (t.last_check ? " · last check " + ago(t.last_check) : "") + (t.max_latency_ms ? " · slow above " + t.max_latency_ms + " ms" : ""))),
           actions),
-        notices,
+        ...notices,
         h("div", { class: "grid cols-4" },
           stat("Uptime 24h", pct(t.uptime["24h"])), stat("Uptime 7 days", pct(t.uptime["7d"])),
           stat("Uptime 30 days", pct(t.uptime["30d"])), stat("Avg response 24h", ms(t.avg_latency_24h), t.status_code ? "last status " + t.status_code : null)),
@@ -576,7 +584,9 @@
 
     // Line with gaps where there is no data.
     let d = "", area = "", seg = [];
+    const dots = [];
     const flush = () => {
+      if (seg.length === 1) dots.push(seg[0]); // a lone point has no line to draw
       if (seg.length) {
         d += seg.map((p, k) => (k ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("");
         area += "M" + seg[0][0].toFixed(1) + " " + y(0) + seg.map((p) => "L" + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("") + "L" + seg[seg.length - 1][0].toFixed(1) + " " + y(0) + "Z";
@@ -586,6 +596,7 @@
     pts.forEach((b, i) => { if (b.n > b.fail) seg.push([x(i), y(b.avg_ms)]); else flush(); });
     flush();
     svg.append(s("path", { class: "area", d: area }), s("path", { class: "line", d }));
+    for (const p of dots) svg.append(s("circle", { cx: p[0], cy: p[1], r: 3, fill: "var(--up)" }));
 
     const longRange = hist.step_s >= 3600;
     const fmt = longRange ? fmtDay : fmtTime;
@@ -705,7 +716,7 @@
       err.replaceChildren(); testOut.replaceChildren(h("span", { class: "muted" }, "Checking…"));
       try {
         const r = await api("POST", "api/v1/test", collect());
-        const cls = r.result === "fail" ? "down" : r.result === "slow" ? "degraded" : "info";
+        const cls = r.result === "fail" ? "down" : r.result === "slow" ? "degraded" : "ok";
         testOut.replaceChildren(h("div", { class: "alert " + cls },
           h("div", {}, h("strong", {}, r.result === "fail" ? "Check failed" : r.result === "slow" ? "Works, but slow" : "Works"),
             h("p", { class: "small" }, [r.status_code ? "HTTP " + r.status_code : null, r.result !== "fail" ? r.latency_ms + " ms" : null].filter(Boolean).join(" · ")),
@@ -753,7 +764,7 @@
         go("/m/" + encodeURIComponent(r.name));
       } catch (e) {
         err.replaceChildren(h("div", { class: "alert down" }, e.message));
-        err.scrollIntoView({ block: "center", behavior: "smooth" });
+        err.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       }
     }));
     return form;
@@ -891,7 +902,7 @@
     const d = i.defaults || {};
     const kv = (k, v) => h("tr", {}, h("td", { class: "muted", style: "width:45%" }, k), h("td", {}, v));
     const yes = (b) => (b ? "on" : "off");
-    const remind = d.remind_every === 0 || d.remind_every === "0s" ? "off" : d.remind_every || "6h";
+    const remind = d.remind_every === 0 || d.remind_every === "0s" ? "off" : prettyDur(d.remind_every) || "6h";
 
     return h("div", { class: "stack" },
       h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Settings"), h("p", { class: "sub" }, "Signed in as " + state.user.username + "."))),
@@ -900,14 +911,14 @@
         h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "System")),
           h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {},
             kv("Version", i.version || state.version || "—"), kv("Host", i.host || "—"),
-            kv("Storage", (i.storage || "sqlite") + ", history kept " + (i.retention || "—")),
+            kv("Storage", (i.storage || "sqlite") + ", history kept " + (prettyDur(i.retention) || "—")),
             kv("Own network check", yes(i.network_check)), kv("Heartbeat", yes(i.heartbeat)),
             kv("/api/stats token", i.api_token ? "set" : "not set (open)"), kv("Trust proxy headers", yes(i.trust_proxy)),
-            kv("Default interval / timeout", (d.interval || "—") + " / " + (d.timeout || "—")),
+            kv("Default interval / timeout", (prettyDur(d.interval) || "—") + " / " + (prettyDur(d.timeout) || "—")),
             kv("DOWN / UP after", (d.fail_threshold || "—") + " / " + (d.ok_threshold || "—") + " checks"),
             kv("Cert warning", d.ssl_warn_days ? d.ssl_warn_days + " days" : "off"),
             kv("Reminders while down", remind),
-            kv("Flap detection", d.flap_threshold ? d.flap_threshold + " changes in " + d.flap_window : "off")))),
+            kv("Flap detection", d.flap_threshold ? d.flap_threshold + " changes in " + prettyDur(d.flap_window) : "off")))),
           h("p", { class: "card-pad muted small" }, "These come from config.yaml."))),
       h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Users"), h("span", { class: "muted small" }, "Every user has full access.")), usersBox,
         h("div", { class: "card-pad", style: "border-top:1px solid var(--border)" }, nuForm)));

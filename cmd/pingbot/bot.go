@@ -39,6 +39,7 @@ type targetSource interface {
 // runBotCommands long-polls Telegram for chat commands and inline callbacks.
 func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config, db statusStore, mon targetSource, manager *state.Manager) {
 	offset := 0
+	var retry time.Duration
 	defer func() {
 		// Confirm handled updates so a restart does not replay them.
 		if offset == 0 {
@@ -60,14 +61,18 @@ func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
-			slog.Warn("telegram getUpdates failed", "error", err)
+			// Back off on repeated failures (bad token, 409 from a second
+			// poller, network down) instead of retrying every few seconds.
+			retry = min(max(retry*2, 3*time.Second), time.Minute)
+			slog.Warn("telegram getUpdates failed", "error", err, "retry_in", retry)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(3 * time.Second):
+			case <-time.After(retry):
 			}
 			continue
 		}
+		retry = 0
 
 		for _, u := range updates {
 			offset = u.UpdateID + 1

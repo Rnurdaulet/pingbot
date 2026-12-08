@@ -311,7 +311,7 @@ func (c *Client) GetUpdates(ctx context.Context, offset, timeoutSec int) ([]Upda
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("telegram getUpdates status %d: %s", resp.StatusCode, body)
+		return nil, &APIError{Method: "getUpdates", Status: resp.StatusCode, Body: string(body)}
 	}
 
 	var parsed getUpdatesResponse
