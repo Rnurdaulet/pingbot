@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -255,3 +256,6 @@ func (s *Store) RecentDowns(limit int) ([]IncidentRow, error) {
 func (s *Store) Close() error {
 	return s.db.Close()
 }
+
+// Ping checks the database connection (for /healthz).
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }

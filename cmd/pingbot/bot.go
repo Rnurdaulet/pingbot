@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Rnurdaulet/pingbot/internal/checker"
 	"github.com/Rnurdaulet/pingbot/internal/config"
+	"github.com/Rnurdaulet/pingbot/internal/monitor"
 	"github.com/Rnurdaulet/pingbot/internal/report"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 	"github.com/Rnurdaulet/pingbot/internal/store"
@@ -26,9 +26,30 @@ type statusStore interface {
 	RecentDowns(limit int) ([]store.IncidentRow, error)
 }
 
+// maxMute caps /mute so a typo like /mute 1000h cannot silence alerts for weeks.
+const maxMute = 7 * 24 * time.Hour
+
+// targetSource is what the bot needs from the monitor.
+type targetSource interface {
+	Targets() []config.Target
+	Get(name string) (monitor.Entry, bool)
+	CheckNow(ctx context.Context, name string) (config.Target, checker.Result, error)
+}
+
 // runBotCommands long-polls Telegram for chat commands and inline callbacks.
-func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config, db statusStore, chk *checker.Checker, manager *state.Manager) {
+func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config, db statusStore, mon targetSource, manager *state.Manager) {
 	offset := 0
+	defer func() {
+		// Confirm handled updates so a restart does not replay them.
+		if offset == 0 {
+			return
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := tg.GetUpdates(cctx, offset, 0); err != nil {
+			slog.Warn("telegram confirm updates on shutdown failed", "error", err)
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -39,9 +60,7 @@ func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
-			if !errors.Is(err, http.ErrHandlerTimeout) {
-				slog.Error("telegram getUpdates failed", "error", err)
-			}
+			slog.Warn("telegram getUpdates failed", "error", err)
 			select {
 			case <-ctx.Done():
 				return
@@ -54,7 +73,7 @@ func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config
 			offset = u.UpdateID + 1
 
 			if u.CallbackQuery != nil {
-				handleCallback(ctx, tg, cfg, chk, manager, u.CallbackQuery)
+				handleCallback(ctx, tg, mon, manager, u.CallbackQuery)
 				continue
 			}
 
@@ -72,13 +91,13 @@ func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config
 			var reply string
 			switch cmd {
 			case "status", "start":
-				reply = buildStatusReply(cfg, db)
+				reply = buildStatusReply(mon.Targets(), db)
 			case "stats", "history":
-				reply = buildStatsReply(cfg, db)
+				reply = buildStatsReply(mon.Targets(), db)
 			case "incidents":
 				reply = buildIncidentsReply(db, args)
 			case "check":
-				reply = buildCheckReply(ctx, cfg, chk, args)
+				reply = buildCheckReply(ctx, mon, strings.Join(args, " "))
 			case "mute":
 				reply = buildMuteReply(manager, args)
 			case "unmute":
@@ -99,7 +118,7 @@ func runBotCommands(ctx context.Context, tg *telegram.Client, cfg *config.Config
 	}
 }
 
-func handleCallback(ctx context.Context, tg *telegram.Client, cfg *config.Config, chk *checker.Checker, manager *state.Manager, cb *telegram.CallbackQuery) {
+func handleCallback(ctx context.Context, tg *telegram.Client, mon targetSource, manager *state.Manager, cb *telegram.CallbackQuery) {
 	chatID := int64(0)
 	if cb.Message != nil {
 		chatID = cb.Message.Chat.ID
@@ -121,7 +140,7 @@ func handleCallback(ctx context.Context, tg *telegram.Client, cfg *config.Config
 	default:
 		if target, ok := telegram.ParseCheckCallback(cb.Data); ok {
 			_ = tg.AnswerCallback(cb.ID, "checking…")
-			reply := buildCheckReply(ctx, cfg, chk, []string{target})
+			reply := buildCheckReply(ctx, mon, target)
 			if err := tg.Send(reply); err != nil {
 				slog.Error("telegram check callback reply failed", "error", err)
 			}
@@ -147,17 +166,17 @@ DOWN alerts include Check and Mute 1h buttons.
 `)
 }
 
-func buildStatusReply(cfg *config.Config, db statusStore) string {
+func buildStatusReply(targets []config.Target, db statusStore) string {
 	rows, err := db.Statuses()
 	if err != nil {
 		slog.Error("status lookup failed", "error", err)
 		return "pingbot status: failed to read store"
 	}
 	statuses := report.StatusMap(rows)
-	return report.FormatStatus(report.Hostname(), cfg.Targets, statuses)
+	return report.FormatStatus(report.Hostname(), targets, statuses)
 }
 
-func buildStatsReply(cfg *config.Config, db statusStore) string {
+func buildStatsReply(targets []config.Target, db statusStore) string {
 	now := time.Now().UTC()
 	rows, err := db.Statuses()
 	if err != nil {
@@ -171,7 +190,7 @@ func buildStatsReply(cfg *config.Config, db statusStore) string {
 		slog.Error("stats incidents lookup failed", "error", err)
 		return "pingbot stats: failed to read incidents"
 	}
-	return report.FormatStats(report.Hostname(), cfg.Targets, statuses, incidents, now)
+	return report.FormatStats(report.Hostname(), targets, statuses, incidents, now)
 }
 
 func buildIncidentsReply(db statusStore, args []string) string {
@@ -194,17 +213,15 @@ func buildIncidentsReply(db statusStore, args []string) string {
 	return report.FormatIncidents(rows, limit)
 }
 
-func buildCheckReply(ctx context.Context, cfg *config.Config, chk *checker.Checker, args []string) string {
-	if len(args) < 1 {
+func buildCheckReply(ctx context.Context, mon targetSource, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
 		return "usage: /check <target>"
 	}
-	name := args[0]
-	t, ok := findTarget(cfg.Targets, name)
-	if !ok {
+	t, r, err := mon.CheckNow(ctx, name)
+	if err != nil {
 		return fmt.Sprintf("unknown target %q\nuse /status to list names", name)
 	}
-
-	r := chk.Check(ctx, t)
 	switch r.Status {
 	case checker.OK:
 		return report.FormatCheck(t.Name, "ok", r.StatusCode, r.Latency, "", t.MaxLatencyMS)
@@ -215,21 +232,12 @@ func buildCheckReply(ctx context.Context, cfg *config.Config, chk *checker.Check
 	}
 }
 
-func findTarget(targets []config.Target, name string) (config.Target, bool) {
-	for _, t := range targets {
-		if strings.EqualFold(t.Name, name) {
-			return t, true
-		}
-	}
-	return config.Target{}, false
-}
-
 func buildMuteReply(manager *state.Manager, args []string) string {
 	if len(args) < 1 {
 		if until, ok := manager.MuteInfo(); ok {
 			left := time.Until(until).Round(time.Second)
 			return fmt.Sprintf("alerts muted until %s UTC (%s left)\nusage: /mute <duration>  e.g. /mute 1h",
-				until.UTC().Format("15:04"), report.FormatDuration(left))
+				until.UTC().Format("2006-01-02 15:04"), report.FormatDuration(left))
 		}
 		return "alerts are not muted\nusage: /mute <duration>  e.g. /mute 1h"
 	}
@@ -238,7 +246,10 @@ func buildMuteReply(manager *state.Manager, args []string) string {
 	if err != nil || d <= 0 {
 		return "usage: /mute <duration>  e.g. 30m, 1h, 2h30m"
 	}
+	if d > maxMute {
+		return "mute is limited to 7 days (168h)"
+	}
 	until := manager.Mute(d)
 	return fmt.Sprintf("alerts muted for %s (until %s UTC)",
-		report.FormatDuration(d), until.UTC().Format("15:04"))
+		report.FormatDuration(d), until.UTC().Format("2006-01-02 15:04"))
 }

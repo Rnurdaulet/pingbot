@@ -145,6 +145,9 @@ func FormatIncidents(incidents []store.IncidentRow, limit int) string {
 		dur := time.Since(inc.StartedAt).Round(time.Second)
 		if inc.EndedAt != nil {
 			end = inc.EndedAt.UTC().Format("15:04")
+			if !sameDay(inc.StartedAt, *inc.EndedAt) {
+				end = inc.EndedAt.UTC().Format("2006-01-02 15:04")
+			}
 			dur = inc.EndedAt.Sub(inc.StartedAt).Round(time.Second)
 		}
 		fmt.Fprintf(&b, "\n🔴 %s down\n  %s → %s (%s)",
@@ -159,6 +162,12 @@ func FormatIncidents(incidents []store.IncidentRow, limit int) string {
 		b.WriteByte('\n')
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func sameDay(a, b time.Time) bool {
+	ay, am, ad := a.UTC().Date()
+	by, bm, bd := b.UTC().Date()
+	return ay == by && am == bm && ad == bd
 }
 
 // FormatInfo renders a redacted config summary safe for Telegram.
