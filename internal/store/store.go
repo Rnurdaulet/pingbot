@@ -95,7 +95,8 @@ var migrations = map[string][]string{
 }
 
 func (s *Store) migrate() error {
-	for _, stmt := range migrations[s.driver] {
+	stmts := append(append([]string{}, migrations[s.driver]...), uiMigrations[s.driver]...)
+	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
