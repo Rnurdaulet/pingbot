@@ -21,11 +21,18 @@ const (
 	Fail
 )
 
+// Causes of a Slow (degraded) result.
+const (
+	CauseLatency = "latency"
+	CauseSSL     = "ssl"
+)
+
 type Result struct {
 	Status     Status
 	Latency    time.Duration
 	StatusCode int
 	Err        string
+	Cause      string // why Slow: CauseLatency or CauseSSL
 }
 
 type Checker struct {
@@ -108,11 +115,12 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 			Latency:    latency,
 			StatusCode: resp.StatusCode,
 			Err:        certErr.err,
+			Cause:      CauseSSL,
 		}
 	}
 
 	if t.MaxLatencyMS > 0 && latency > time.Duration(t.MaxLatencyMS)*time.Millisecond {
-		return Result{Status: Slow, Latency: latency, StatusCode: resp.StatusCode}
+		return Result{Status: Slow, Latency: latency, StatusCode: resp.StatusCode, Cause: CauseLatency}
 	}
 
 	return Result{Status: OK, Latency: latency, StatusCode: resp.StatusCode}

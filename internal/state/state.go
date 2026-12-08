@@ -1,6 +1,7 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -29,13 +30,61 @@ type Store interface {
 	CloseIncidents(target string, at time.Time) error
 }
 
+// MuteStore persists the mute deadline so a restart does not unmute.
+// Optional: a Store that also implements it is used for that.
+type MuteStore interface {
+	SetMute(until time.Time) error
+}
+
+// PermanentError marks a delivery error that retrying cannot fix
+// (e.g. Telegram rejecting the message). Such alerts are dropped at once.
+type PermanentError interface {
+	Permanent() bool
+}
+
+const (
+	alertQueueSize  = 256
+	maxAlertAge     = time.Hour // keep retrying an undelivered alert this long
+	maxRetryBackoff = time.Minute
+	flushTimeout    = 5 * time.Second // on Close, wait this long for the queue
+	minStableFor    = 5 * time.Minute
+)
+
 type tracker struct {
 	status    Status
 	failCount int
 	okCount   int
 	slowCount int
-	downSince time.Time
-	slowSince time.Time
+	since     time.Time // when the current status began
+	reason    string    // why down or degraded
+	cause     string    // checker cause of a degraded status
+	lastAlert time.Time // last DOWN/degraded alert or reminder
+
+	changes  []time.Time // status changes within the flap window
+	flapping bool
+
+	last   checker.Result
+	lastAt time.Time
+}
+
+// TargetState is a point-in-time view of one target for the web UI and API.
+type TargetState struct {
+	Name       string         `json:"name"`
+	Status     Status         `json:"status"`
+	Since      time.Time      `json:"since"`
+	Reason     string         `json:"reason,omitempty"`
+	Cause      string         `json:"cause,omitempty"`
+	Flapping   bool           `json:"flapping"`
+	LastCheck  time.Time      `json:"last_check"`
+	LatencyMS  int64          `json:"latency_ms"`
+	StatusCode int            `json:"status_code,omitempty"`
+	LastError  string         `json:"last_error,omitempty"`
+	LastResult checker.Status `json:"-"`
+}
+
+type queued struct {
+	msg Message
+	at  time.Time
 }
 
 type Manager struct {
@@ -43,8 +92,9 @@ type Manager struct {
 	targets    map[string]*tracker
 	notifier   Notifier
 	store      Store
-	alerts     chan Message
+	alerts     chan queued
 	done       chan struct{}
+	quit       chan struct{}
 	mutedUntil atomic.Int64 // unix nano; 0 = not muted
 	suppressed bool         // an alert was dropped during the current mute
 	muteTimer  *time.Timer
@@ -56,8 +106,9 @@ func NewManager(notifier Notifier, store Store) *Manager {
 		targets:  make(map[string]*tracker),
 		notifier: notifier,
 		store:    store,
-		alerts:   make(chan Message, 64),
+		alerts:   make(chan queued, alertQueueSize),
 		done:     make(chan struct{}),
+		quit:     make(chan struct{}),
 	}
 	go m.senderLoop()
 	return m
@@ -68,14 +119,44 @@ func NewManager(notifier Notifier, store Store) *Manager {
 // A single goroutine preserves alert ordering (down before up).
 func (m *Manager) senderLoop() {
 	defer close(m.done)
-	for msg := range m.alerts {
-		if err := m.notifier.SendMessage(msg); err != nil {
-			slog.Error("telegram send failed", "error", err)
-		}
+	for q := range m.alerts {
+		m.deliver(q)
 	}
 }
 
-// Close stops the mute timer, flushes queued alerts, and stops the sender.
+// deliver retries an alert with backoff until it is sent, rejected for good,
+// older than maxAlertAge, or pingbot shuts down. A short network outage on
+// pingbot's host therefore delays alerts instead of losing them.
+func (m *Manager) deliver(q queued) {
+	backoff := 2 * time.Second
+	for {
+		err := m.notifier.SendMessage(q.msg)
+		if err == nil {
+			slog.Info("alert sent", "alert", firstLine(q.msg.Text))
+			return
+		}
+		var perm PermanentError
+		if errors.As(err, &perm) && perm.Permanent() {
+			slog.Error("alert rejected, dropping", "alert", firstLine(q.msg.Text), "error", err)
+			return
+		}
+		if time.Since(q.at) > maxAlertAge {
+			slog.Error("alert not delivered within 1h, dropping", "alert", firstLine(q.msg.Text), "error", err)
+			return
+		}
+		slog.Warn("alert send failed, will retry", "alert", firstLine(q.msg.Text), "retry_in", backoff, "error", err)
+		select {
+		case <-time.After(backoff):
+		case <-m.quit:
+			slog.Error("alert not delivered before shutdown", "alert", firstLine(q.msg.Text), "error", err)
+			return
+		}
+		backoff = min(backoff*2, maxRetryBackoff)
+	}
+}
+
+// Close stops the mute timer, flushes queued alerts (up to flushTimeout),
+// and stops the sender.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.stopMuteTimerLocked()
@@ -83,7 +164,12 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 
 	close(m.alerts)
-	<-m.done
+	select {
+	case <-m.done:
+	case <-time.After(flushTimeout):
+		close(m.quit)
+		<-m.done
+	}
 }
 
 // Restore seeds a tracker before checks start.
@@ -93,31 +179,70 @@ func (m *Manager) Restore(target string, status Status, since time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	tr := &tracker{}
 	switch status {
-	case Down:
-		tr.status = Down
-		tr.downSince = since
-	case Degraded:
-		tr.status = Degraded
-		tr.slowSince = since
-	case Up:
-		tr.status = Up
+	case Down, Degraded, Up:
 	default:
 		return
 	}
-	m.targets[target] = tr
+	// lastAlert = since: a target that has been down longer than remind_every
+	// gets a reminder on the first check after a restart.
+	m.targets[target] = &tracker{status: status, since: since, lastAlert: since}
+}
+
+// RestoreMute re-applies a persisted mute deadline after a restart.
+func (m *Manager) RestoreMute(until time.Time) {
+	d := time.Until(until)
+	if d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setMuteLocked(until, d)
+}
+
+// Forget drops a target that was deleted, so it disappears from snapshots.
+func (m *Manager) Forget(target string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.targets, target)
+}
+
+// Snapshot returns the current state of every known target, sorted by name.
+func (m *Manager) Snapshot() []TargetState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	out := make([]TargetState, 0, len(m.targets))
+	for name, tr := range m.targets {
+		out = append(out, TargetState{
+			Name:       name,
+			Status:     tr.status,
+			Since:      tr.since,
+			Reason:     tr.reason,
+			Cause:      tr.cause,
+			Flapping:   tr.flapping,
+			LastCheck:  tr.lastAt,
+			LatencyMS:  tr.last.Latency.Milliseconds(),
+			StatusCode: tr.last.StatusCode,
+			LastError:  tr.last.Err,
+			LastResult: tr.last.Status,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 func (m *Manager) Apply(t config.Target, r checker.Result) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := time.Now()
 	tr, ok := m.targets[t.Name]
 	if !ok {
-		tr = &tracker{status: Unknown}
+		tr = &tracker{status: Unknown, since: now}
 		m.targets[t.Name] = tr
 	}
+	tr.last, tr.lastAt = r, now
 
 	switch r.Status {
 	case checker.Fail:
@@ -125,7 +250,9 @@ func (m *Manager) Apply(t config.Target, r checker.Result) {
 		tr.okCount = 0
 		tr.slowCount = 0
 		if tr.status != Down && tr.failCount >= t.FailThreshold {
-			m.transitionDown(t, tr, r)
+			m.transitionDown(t, tr, r, now)
+		} else if tr.status == Down {
+			tr.reason = r.Err
 		}
 
 	case checker.Slow:
@@ -135,12 +262,11 @@ func (m *Manager) Apply(t config.Target, r checker.Result) {
 		switch tr.status {
 		case Down:
 			if tr.slowCount >= t.OkThreshold {
-				m.transitionUpFromDown(t, tr, r)
-				m.transitionDegraded(t, tr, r)
+				m.transitionDegraded(t, tr, r, now)
 			}
 		case Up, Unknown:
 			if tr.slowCount >= t.FailThreshold {
-				m.transitionDegraded(t, tr, r)
+				m.transitionDegraded(t, tr, r, now)
 			}
 		}
 
@@ -149,89 +275,186 @@ func (m *Manager) Apply(t config.Target, r checker.Result) {
 		tr.failCount = 0
 		tr.slowCount = 0
 		switch tr.status {
-		case Down:
+		case Down, Degraded:
 			if tr.okCount >= t.OkThreshold {
-				m.transitionUpFromDown(t, tr, r)
-			}
-		case Degraded:
-			if tr.okCount >= t.OkThreshold {
-				m.transitionUpFromDegraded(t, tr, r)
+				m.transitionUp(t, tr, r, now)
 			}
 		case Unknown:
 			tr.status = Up
+			tr.since = now
 			m.persistStatus(t.Name, Up)
 			m.closeIncidents(t.Name)
 		}
 	}
+
+	m.checkFlapEndLocked(t, tr, now)
+	m.remindLocked(t, tr, now)
 }
 
-func (m *Manager) transitionDown(t config.Target, tr *tracker, r checker.Result) {
+func (m *Manager) transitionDown(t config.Target, tr *tracker, r checker.Result, now time.Time) {
 	wasUnknown := tr.status == Unknown
 	tr.status = Down
-	tr.downSince = time.Now()
+	tr.since = now
+	tr.reason = r.Err
+	tr.cause = ""
+	tr.lastAlert = now
 
 	m.persistStatus(t.Name, Down)
 	m.closeIncidents(t.Name)
-	if err := m.store.OpenIncident(t.Name, string(Down), r.Err, tr.downSince); err != nil {
+	if err := m.store.OpenIncident(t.Name, string(Down), r.Err, now); err != nil {
 		slog.Error("store open incident", "target", t.Name, "error", err)
 	}
+	slog.Info("target down", "target", t.Name, "reason", r.Err)
 
 	msg := fmt.Sprintf("🔴 <b>%s</b> DOWN\n%s", html.EscapeString(t.Name), html.EscapeString(r.Err))
 	if wasUnknown {
 		msg += "\n(first check after startup)"
 	}
-	m.notify(Message{
-		Text:    msg,
-		HTML:    true,
-		Buttons: downButtons(t.Name),
-	})
+	m.notifyChange(t, tr, now, Message{Text: msg, HTML: true, Buttons: downButtons(t.Name)})
 }
 
-func (m *Manager) transitionUpFromDown(t config.Target, tr *tracker, r checker.Result) {
-	downFor := time.Since(tr.downSince).Round(time.Second)
+// transitionUp handles recovery from down or degraded.
+func (m *Manager) transitionUp(t config.Target, tr *tracker, r checker.Result, now time.Time) {
+	from, lasted := tr.status, now.Sub(tr.since).Round(time.Second)
+	cause := tr.cause
 	tr.status = Up
+	tr.since = now
+	tr.reason, tr.cause = "", ""
 
 	m.persistStatus(t.Name, Up)
 	m.closeIncidents(t.Name)
+	slog.Info("target up", "target", t.Name, "was", from, "for", lasted)
 
-	m.notify(Message{
-		Text: fmt.Sprintf("🟢 <b>%s</b> UP\ndown for %s\nlatency %dms",
-			html.EscapeString(t.Name), formatDuration(downFor), r.Latency.Milliseconds()),
-		HTML: true,
-	})
+	name := html.EscapeString(t.Name)
+	var text string
+	switch {
+	case from == Down:
+		text = fmt.Sprintf("🟢 <b>%s</b> UP\ndown for %s\nlatency %dms", name, formatDuration(lasted), r.Latency.Milliseconds())
+	case cause == checker.CauseSSL:
+		text = fmt.Sprintf("🟢 <b>%s</b> OK\ncertificate renewed (warning lasted %s)", name, formatDuration(lasted))
+	default:
+		text = fmt.Sprintf("🟢 <b>%s</b> OK\nlatency back to normal: %dms (was slow for %s)", name, r.Latency.Milliseconds(), formatDuration(lasted))
+	}
+	m.notifyChange(t, tr, now, Message{Text: text, HTML: true})
 }
 
-func (m *Manager) transitionDegraded(t config.Target, tr *tracker, r checker.Result) {
+// transitionDegraded handles up/unknown → degraded and down → degraded.
+// From down it is a single message (it used to be "UP" followed by "SLOW").
+func (m *Manager) transitionDegraded(t config.Target, tr *tracker, r checker.Result, now time.Time) {
+	from, lasted := tr.status, now.Sub(tr.since).Round(time.Second)
+	reason := degradedReason(t, r)
 	tr.status = Degraded
-	tr.slowSince = time.Now()
+	tr.since = now
+	tr.reason, tr.cause = reason, r.Cause
+	tr.lastAlert = now
 
 	m.persistStatus(t.Name, Degraded)
-	reason := r.Err
-	if reason == "" {
-		reason = fmt.Sprintf("latency %dms > %dms", r.Latency.Milliseconds(), t.MaxLatencyMS)
-	}
-	if err := m.store.OpenIncident(t.Name, string(Degraded), reason, tr.slowSince); err != nil {
+	m.closeIncidents(t.Name)
+	if err := m.store.OpenIncident(t.Name, string(Degraded), reason, now); err != nil {
 		slog.Error("store open incident", "target", t.Name, "error", err)
 	}
+	slog.Info("target degraded", "target", t.Name, "reason", reason)
 
-	m.notify(Message{
-		Text: fmt.Sprintf("🟡 <b>%s</b> SLOW\n%s", html.EscapeString(t.Name), html.EscapeString(reason)),
-		HTML: true,
-	})
+	text := fmt.Sprintf("🟡 <b>%s</b> %s\n%s", html.EscapeString(t.Name), degradedLabel(r.Cause), html.EscapeString(reason))
+	if from == Down {
+		text = fmt.Sprintf("🟡 <b>%s</b> UP, but %s\ndown for %s\n%s", html.EscapeString(t.Name),
+			strings.ToLower(degradedLabel(r.Cause)), formatDuration(lasted), html.EscapeString(reason))
+	}
+	m.notifyChange(t, tr, now, Message{Text: text, HTML: true})
 }
 
-func (m *Manager) transitionUpFromDegraded(t config.Target, tr *tracker, r checker.Result) {
-	slowFor := time.Since(tr.slowSince).Round(time.Second)
-	tr.status = Up
+func degradedReason(t config.Target, r checker.Result) string {
+	if r.Err != "" {
+		return r.Err
+	}
+	return fmt.Sprintf("latency %dms > %dms", r.Latency.Milliseconds(), t.MaxLatencyMS)
+}
 
-	m.persistStatus(t.Name, Up)
-	m.closeIncidents(t.Name)
+func degradedLabel(cause string) string {
+	if cause == checker.CauseSSL {
+		return "CERT EXPIRING"
+	}
+	return "SLOW"
+}
 
-	m.notify(Message{
-		Text: fmt.Sprintf("🟢 <b>%s</b> OK\nlatency back to normal: %dms (was slow for %s)",
-			html.EscapeString(t.Name), r.Latency.Milliseconds(), formatDuration(slowFor)),
-		HTML: true,
-	})
+// notifyChange records a status change for flap detection, then sends msg
+// unless the target is flapping.
+func (m *Manager) notifyChange(t config.Target, tr *tracker, now time.Time, msg Message) {
+	if t.FlapLimit > 0 && t.FlapWindow > 0 {
+		tr.changes = append(tr.changes, now)
+		cut := 0
+		for cut < len(tr.changes) && now.Sub(tr.changes[cut]) > t.FlapWindow {
+			cut++
+		}
+		tr.changes = tr.changes[cut:]
+
+		if tr.flapping {
+			return
+		}
+		if len(tr.changes) >= t.FlapLimit {
+			tr.flapping = true
+			slog.Warn("target flapping, pausing its alerts", "target", t.Name, "changes", len(tr.changes))
+			m.notify(Message{
+				Text: fmt.Sprintf("🟠 <b>%s</b> FLAPPING\n%d status changes in %s, now %s.\nUp/down alerts for it are paused until it is stable for %s.",
+					html.EscapeString(t.Name), len(tr.changes), formatDuration(t.FlapWindow), tr.status, formatDuration(stableFor(t))),
+				HTML:    true,
+				Buttons: downButtons(t.Name),
+			})
+			return
+		}
+	}
+	m.notify(msg)
+}
+
+func stableFor(t config.Target) time.Duration {
+	return max(t.FlapWindow/4, minStableFor)
+}
+
+// checkFlapEndLocked ends flapping once the target kept one status long enough.
+func (m *Manager) checkFlapEndLocked(t config.Target, tr *tracker, now time.Time) {
+	if !tr.flapping || now.Sub(tr.since) < stableFor(t) {
+		return
+	}
+	tr.flapping = false
+	tr.changes = nil
+	tr.lastAlert = now
+	slog.Info("target stable again", "target", t.Name, "status", tr.status)
+
+	emoji := map[Status]string{Up: "🟢", Down: "🔴", Degraded: "🟡"}[tr.status]
+	text := fmt.Sprintf("%s <b>%s</b> stable again: %s for %s", emoji, html.EscapeString(t.Name),
+		strings.ToUpper(string(tr.status)), formatDuration(now.Sub(tr.since)))
+	if tr.reason != "" {
+		text += "\n" + html.EscapeString(tr.reason)
+	}
+	msg := Message{Text: text, HTML: true}
+	if tr.status == Down {
+		msg.Buttons = downButtons(t.Name)
+	}
+	m.notify(msg)
+}
+
+// remindLocked repeats the alert for a target that stays down or degraded,
+// so a single message lost in a busy chat does not hide a long outage.
+func (m *Manager) remindLocked(t config.Target, tr *tracker, now time.Time) {
+	if t.Remind <= 0 || tr.flapping || (tr.status != Down && tr.status != Degraded) {
+		return
+	}
+	if now.Sub(tr.lastAlert) < t.Remind {
+		return
+	}
+	tr.lastAlert = now
+
+	name := html.EscapeString(t.Name)
+	lasted := formatDuration(now.Sub(tr.since))
+	msg := Message{HTML: true}
+	if tr.status == Down {
+		msg.Text = fmt.Sprintf("🔴 <b>%s</b> still DOWN (for %s)\n%s", name, lasted, html.EscapeString(tr.reason))
+		msg.Buttons = downButtons(t.Name)
+	} else {
+		msg.Text = fmt.Sprintf("🟡 <b>%s</b> still %s (for %s)\n%s", name, degradedLabel(tr.cause), lasted, html.EscapeString(tr.reason))
+	}
+	slog.Info("reminder", "target", t.Name, "status", tr.status, "for", lasted)
+	m.notify(msg)
 }
 
 // downButtons builds inline actions for a DOWN alert.
@@ -264,11 +487,16 @@ func (m *Manager) Mute(d time.Duration) time.Time {
 	defer m.mu.Unlock()
 
 	until := time.Now().Add(d)
+	m.setMuteLocked(until, d)
+	m.persistMute(until)
+	return until
+}
+
+func (m *Manager) setMuteLocked(until time.Time, d time.Duration) {
 	deadline := until.UnixNano()
 	m.mutedUntil.Store(deadline)
 	m.stopMuteTimerLocked()
 	m.muteTimer = time.AfterFunc(d, func() { m.onMuteDeadline(deadline) })
-	return until
 }
 
 // Unmute resumes alerts. If any were suppressed, one summary is queued.
@@ -277,7 +505,18 @@ func (m *Manager) Unmute() {
 	defer m.mu.Unlock()
 	m.mutedUntil.Store(0)
 	m.stopMuteTimerLocked()
+	m.persistMute(time.Time{})
 	m.flushSuppressedLocked()
+}
+
+func (m *Manager) persistMute(until time.Time) {
+	ms, ok := m.store.(MuteStore)
+	if !ok {
+		return
+	}
+	if err := ms.SetMute(until); err != nil {
+		slog.Error("store set mute", "error", err)
+	}
 }
 
 func (m *Manager) onMuteDeadline(deadline int64) {
@@ -328,10 +567,10 @@ func (m *Manager) muteSummaryLocked() Message {
 			switch tr.status {
 			case Down:
 				fmt.Fprintf(&b, "\n🔴 <b>%s</b> down for %s",
-					html.EscapeString(name), formatDuration(time.Since(tr.downSince)))
+					html.EscapeString(name), formatDuration(time.Since(tr.since)))
 			case Degraded:
-				fmt.Fprintf(&b, "\n🟡 <b>%s</b> slow for %s",
-					html.EscapeString(name), formatDuration(time.Since(tr.slowSince)))
+				fmt.Fprintf(&b, "\n🟡 <b>%s</b> %s for %s",
+					html.EscapeString(name), strings.ToLower(degradedLabel(tr.cause)), formatDuration(time.Since(tr.since)))
 			}
 		}
 	}
@@ -361,7 +600,7 @@ func (m *Manager) muted() bool {
 func (m *Manager) notify(msg Message) {
 	if m.muted() {
 		m.suppressed = true
-		slog.Info("alert suppressed (muted)", "text", msg.Text)
+		slog.Info("alert suppressed (muted)", "alert", firstLine(msg.Text))
 		return
 	}
 	m.enqueueLocked(msg)
@@ -374,18 +613,28 @@ func (m *Manager) enqueueLocked(msg Message) {
 		return
 	}
 	select {
-	case m.alerts <- msg:
+	case m.alerts <- queued{msg: msg, at: time.Now()}:
 	default:
-		slog.Warn("alert queue full, dropping alert", "text", msg.Text)
+		slog.Error("alert queue full, dropping alert", "alert", firstLine(msg.Text))
 	}
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 func formatDuration(d time.Duration) string {
 	d = d.Round(time.Second)
-	h := d / time.Hour
+	days := d / (24 * time.Hour)
+	h := (d % (24 * time.Hour)) / time.Hour
 	mnt := (d % time.Hour) / time.Minute
 	s := (d % time.Minute) / time.Second
 	switch {
+	case days > 0:
+		return fmt.Sprintf("%dd %dh", days, h)
 	case h > 0:
 		return fmt.Sprintf("%dh %dm", h, mnt)
 	case mnt > 0:
