@@ -127,8 +127,10 @@ func (c *Checker) checkSSL(t config.Target, resp *http.Response) *sslResult {
 	if t.SSLWarnDays <= 0 {
 		return nil
 	}
+	// ssl_warn_days is on by default for https targets; a redirect to plain
+	// http leaves nothing to inspect, which is not a failure in itself.
 	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
-		return &sslResult{status: Fail, err: "ssl cert missing"}
+		return nil
 	}
 
 	now := c.now()

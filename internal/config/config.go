@@ -1,9 +1,16 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -22,19 +29,50 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
+// MarshalJSON renders durations as Go duration strings ("30s"), matching YAML.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string like \"30s\": %w", err)
+	}
+	if s == "" {
+		*d = 0
+		return nil
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", s, err)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
 type Config struct {
-	Server    Server    `yaml:"server"`
-	Telegram  Telegram  `yaml:"telegram"`
-	Heartbeat Heartbeat `yaml:"heartbeat"`
-	Storage   Storage   `yaml:"storage"`
-	Defaults  Defaults  `yaml:"defaults"`
-	Targets   []Target  `yaml:"targets"`
+	Server       Server       `yaml:"server"`
+	Telegram     Telegram     `yaml:"telegram"`
+	Heartbeat    Heartbeat    `yaml:"heartbeat"`
+	Storage      Storage      `yaml:"storage"`
+	NetworkCheck NetworkCheck `yaml:"network_check"`
+	Defaults     Defaults     `yaml:"defaults"`
+	Targets      []Target     `yaml:"targets"`
 }
 
 type Server struct {
 	Addr     string `yaml:"addr"`
-	APIToken string `yaml:"api_token"` // Bearer for /api/*; empty = open
+	APIToken string `yaml:"api_token"` // Bearer for /api/stats; empty = open
+	// UI serves the web interface at "/". Nil = on.
+	UI *bool `yaml:"ui"`
+	// TrustProxy reads the client IP from X-Forwarded-For / X-Real-IP
+	// (login rate limiting). Enable only behind a reverse proxy.
+	TrustProxy bool `yaml:"trust_proxy"`
 }
+
+// UIEnabled reports whether the web interface is served. Default on.
+func (s Server) UIEnabled() bool { return s.UI == nil || *s.UI }
 
 type Telegram struct {
 	BotToken       string `yaml:"bot_token"`
@@ -61,29 +99,71 @@ type Storage struct {
 	Driver string `yaml:"driver"` // "sqlite" (default) or "postgres"
 	Path   string `yaml:"path"`   // sqlite file path
 	DSN    string `yaml:"dsn"`    // postgres connection string
+	// Retention keeps per-check history (latency charts) this long. Default 30 days.
+	Retention Duration `yaml:"retention"`
 }
+
+// NetworkCheck guards against false DOWN alerts when pingbot's own host
+// loses connectivity: before a target is declared down, these URLs are
+// probed, and if none answers the failure is not counted.
+type NetworkCheck struct {
+	Enabled *bool    `yaml:"enabled"` // nil = on
+	URLs    []string `yaml:"urls"`
+}
+
+// IsEnabled reports whether the connectivity guard runs. Default on.
+func (n NetworkCheck) IsEnabled() bool { return n.Enabled == nil || *n.Enabled }
+
+// DefaultNetworkCheckURLs are probed when network_check.urls is empty.
+// Telegram is contacted anyway; 1.1.1.1 is an independent second opinion.
+var DefaultNetworkCheckURLs = []string{"https://api.telegram.org", "https://1.1.1.1"}
 
 type Defaults struct {
 	Interval      Duration `yaml:"interval"`
 	Timeout       Duration `yaml:"timeout"`
 	FailThreshold int      `yaml:"fail_threshold"`
 	OkThreshold   int      `yaml:"ok_threshold"`
+	// SSLWarnDays applies to https targets without their own value. Nil = 14, 0 = off.
+	SSLWarnDays *int `yaml:"ssl_warn_days"`
+	// RemindEvery repeats the DOWN alert while a target stays down. Nil = 6h, "0s" = off.
+	RemindEvery *Duration `yaml:"remind_every"`
+	// FlapThreshold state changes within FlapWindow mark a target as flapping:
+	// one FLAPPING alert, then silence until it is stable again. 0 = off.
+	FlapThreshold *int     `yaml:"flap_threshold"`
+	FlapWindow    Duration `yaml:"flap_window"`
 }
 
+const (
+	defaultSSLWarnDays   = 14
+	defaultRemindEvery   = 6 * time.Hour
+	defaultFlapThreshold = 6
+	defaultFlapWindow    = time.Hour
+	defaultRetention     = 30 * 24 * time.Hour
+)
+
+// Target is one monitored endpoint. YAML targets come from the config file;
+// the same struct, as JSON, describes targets created in the web UI.
 type Target struct {
-	Name            string            `yaml:"name"`
-	URL             string            `yaml:"url"`
-	Method          string            `yaml:"method"`
-	Headers         map[string]string `yaml:"headers"`
-	Body            string            `yaml:"body"`
-	ExpectStatus    []int             `yaml:"expect_status"`
-	FollowRedirects *bool             `yaml:"follow_redirects"` // nil = true, except expect_status has a 3xx
-	Interval        Duration          `yaml:"interval"`
-	Timeout         Duration          `yaml:"timeout"`
-	MaxLatencyMS    int               `yaml:"max_latency_ms"`
-	SSLWarnDays     int               `yaml:"ssl_warn_days"` // 0 = off; warn when cert expires within N days
-	FailThreshold   int               `yaml:"fail_threshold"`
-	OkThreshold     int               `yaml:"ok_threshold"`
+	Name            string            `yaml:"name" json:"name"`
+	URL             string            `yaml:"url" json:"url"`
+	Method          string            `yaml:"method" json:"method"`
+	Headers         map[string]string `yaml:"headers" json:"headers,omitempty"`
+	Body            string            `yaml:"body" json:"body,omitempty"`
+	ExpectStatus    []int             `yaml:"expect_status" json:"expect_status"`
+	FollowRedirects *bool             `yaml:"follow_redirects" json:"follow_redirects"` // nil = true, except expect_status has a 3xx
+	Interval        Duration          `yaml:"interval" json:"interval"`
+	Timeout         Duration          `yaml:"timeout" json:"timeout"`
+	MaxLatencyMS    int               `yaml:"max_latency_ms" json:"max_latency_ms"`
+	// SSLWarn is the configured ssl_warn_days; SSLWarnDays is the resolved value (0 = off).
+	SSLWarn       *int      `yaml:"ssl_warn_days" json:"ssl_warn_days"`
+	SSLWarnDays   int       `yaml:"-" json:"-"`
+	FailThreshold int       `yaml:"fail_threshold" json:"fail_threshold"`
+	OkThreshold   int       `yaml:"ok_threshold" json:"ok_threshold"`
+	RemindEvery   *Duration `yaml:"remind_every" json:"remind_every,omitempty"`
+	// Resolved alerting policy (from the target or defaults).
+	Remind     time.Duration `yaml:"-" json:"-"`
+	FlapLimit  int           `yaml:"-" json:"-"`
+	FlapWindow time.Duration `yaml:"-" json:"-"`
 }
 
 // FollowRedirectsEnabled reports whether checks should follow HTTP redirects.
@@ -110,13 +190,16 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	expanded := os.Expand(string(raw), func(key string) string {
-		return os.Getenv(key)
-	})
+	return Parse(raw)
+}
+
+// Parse expands ${VAR} references, decodes YAML, applies defaults and validates.
+func Parse(raw []byte) (*Config, error) {
+	expanded := ExpandEnv(string(raw), os.LookupEnv)
 
 	var cfg Config
-	if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
-		return nil, fmt.Errorf("parse yaml: %w", err)
+	if err := decodeStrict([]byte(expanded), &cfg); err != nil {
+		return nil, err
 	}
 
 	cfg.applyDefaults()
@@ -124,6 +207,44 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// decodeStrict rejects unknown keys, but only warns about them: failing on a
+// key pingbot doesn't know would break existing configs on upgrade.
+func decodeStrict(data []byte, cfg *Config) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	err := dec.Decode(cfg)
+	if err == nil || errors.Is(err, io.EOF) {
+		return nil
+	}
+	if strings.Contains(err.Error(), "not found in type") {
+		slog.Warn("config has unknown fields (typo?), ignoring them", "error", err)
+		*cfg = Config{}
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return fmt.Errorf("parse yaml: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("parse yaml: %w", err)
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// ExpandEnv replaces ${NAME} with the variable's value. Unlike os.Expand it
+// leaves every other "$" alone, so passwords and headers containing "$"
+// survive. Unset variables become empty and are logged once each.
+func ExpandEnv(s string, lookup func(string) (string, bool)) string {
+	warned := map[string]bool{}
+	return envRef.ReplaceAllStringFunc(s, func(m string) string {
+		name := envRef.FindStringSubmatch(m)[1]
+		v, ok := lookup(name)
+		if !ok && !warned[name] {
+			warned[name] = true
+			slog.Warn("config references an unset environment variable", "name", name)
+		}
+		return v
+	})
 }
 
 func (c *Config) applyDefaults() {
@@ -135,6 +256,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Storage.Driver == "sqlite" && c.Storage.Path == "" {
 		c.Storage.Path = "data/pingbot.db"
+	}
+	if c.Storage.Retention == 0 {
+		c.Storage.Retention = Duration(defaultRetention)
+	}
+	if len(c.NetworkCheck.URLs) == 0 {
+		c.NetworkCheck.URLs = DefaultNetworkCheckURLs
 	}
 	if c.Heartbeat.URL != "" && c.Heartbeat.Interval == 0 {
 		c.Heartbeat.Interval = Duration(60 * time.Second)
@@ -151,32 +278,72 @@ func (c *Config) applyDefaults() {
 	if c.Defaults.OkThreshold == 0 {
 		c.Defaults.OkThreshold = 2
 	}
+	if c.Defaults.SSLWarnDays == nil {
+		v := defaultSSLWarnDays
+		c.Defaults.SSLWarnDays = &v
+	}
+	if c.Defaults.RemindEvery == nil {
+		v := Duration(defaultRemindEvery)
+		c.Defaults.RemindEvery = &v
+	}
+	if c.Defaults.FlapThreshold == nil {
+		v := defaultFlapThreshold
+		c.Defaults.FlapThreshold = &v
+	}
+	if c.Defaults.FlapWindow == 0 {
+		c.Defaults.FlapWindow = Duration(defaultFlapWindow)
+	}
 
 	for i := range c.Targets {
-		t := &c.Targets[i]
-		if t.Method == "" {
-			t.Method = "GET"
-		}
-		if len(t.ExpectStatus) == 0 {
-			t.ExpectStatus = []int{200}
-		}
-		if t.FollowRedirects == nil {
-			follow := !hasRedirectStatus(t.ExpectStatus)
-			t.FollowRedirects = &follow
-		}
-		if t.Interval == 0 {
-			t.Interval = c.Defaults.Interval
-		}
-		if t.Timeout == 0 {
-			t.Timeout = c.Defaults.Timeout
-		}
-		if t.FailThreshold == 0 {
-			t.FailThreshold = c.Defaults.FailThreshold
-		}
-		if t.OkThreshold == 0 {
-			t.OkThreshold = c.Defaults.OkThreshold
-		}
+		c.Defaults.Apply(&c.Targets[i])
 	}
+}
+
+// Apply fills unset target fields from the defaults and resolves derived
+// values. Used for YAML targets and for targets created in the web UI.
+func (d Defaults) Apply(t *Target) {
+	t.Method = strings.ToUpper(strings.TrimSpace(t.Method))
+	if t.Method == "" {
+		t.Method = "GET"
+	}
+	if len(t.ExpectStatus) == 0 {
+		t.ExpectStatus = []int{200}
+	}
+	if t.FollowRedirects == nil {
+		follow := !hasRedirectStatus(t.ExpectStatus)
+		t.FollowRedirects = &follow
+	}
+	if t.Interval == 0 {
+		t.Interval = d.Interval
+	}
+	if t.Timeout == 0 {
+		t.Timeout = d.Timeout
+	}
+	if t.FailThreshold == 0 {
+		t.FailThreshold = d.FailThreshold
+	}
+	if t.OkThreshold == 0 {
+		t.OkThreshold = d.OkThreshold
+	}
+
+	switch {
+	case t.SSLWarn != nil:
+		t.SSLWarnDays = *t.SSLWarn
+	case strings.HasPrefix(strings.ToLower(t.URL), "https://") && d.SSLWarnDays != nil:
+		// Expiring certificates are the most common silent outage; warn by default.
+		t.SSLWarnDays = *d.SSLWarnDays
+	}
+
+	switch {
+	case t.RemindEvery != nil:
+		t.Remind = t.RemindEvery.Std()
+	case d.RemindEvery != nil:
+		t.Remind = d.RemindEvery.Std()
+	}
+	if d.FlapThreshold != nil {
+		t.FlapLimit = *d.FlapThreshold
+	}
+	t.FlapWindow = d.FlapWindow.Std()
 }
 
 func (c *Config) validate() error {
@@ -195,31 +362,103 @@ func (c *Config) validate() error {
 	if c.Telegram.ChatID == "" {
 		return fmt.Errorf("telegram.chat_id is required")
 	}
-	if len(c.Targets) == 0 {
-		return fmt.Errorf("at least one target is required")
+	if c.Heartbeat.URL != "" {
+		if err := checkHTTPURL(c.Heartbeat.URL); err != nil {
+			return fmt.Errorf("heartbeat.url: %w", err)
+		}
+		if c.Heartbeat.Interval <= 0 {
+			return fmt.Errorf("heartbeat.interval must be > 0")
+		}
+	}
+	for _, u := range c.NetworkCheck.URLs {
+		if err := checkHTTPURL(u); err != nil {
+			return fmt.Errorf("network_check.urls: %w", err)
+		}
+	}
+	if c.Defaults.Interval <= 0 || c.Defaults.Timeout <= 0 {
+		return fmt.Errorf("defaults.interval and defaults.timeout must be > 0")
+	}
+	if c.Defaults.FailThreshold < 1 || c.Defaults.OkThreshold < 1 {
+		return fmt.Errorf("defaults.fail_threshold and defaults.ok_threshold must be >= 1")
+	}
+	if *c.Defaults.SSLWarnDays < 0 {
+		return fmt.Errorf("defaults.ssl_warn_days must be >= 0")
+	}
+	if c.Defaults.RemindEvery.Std() < 0 {
+		return fmt.Errorf("defaults.remind_every must be >= 0")
+	}
+	if *c.Defaults.FlapThreshold < 0 {
+		return fmt.Errorf("defaults.flap_threshold must be >= 0")
 	}
 
 	seen := make(map[string]bool, len(c.Targets))
 	for _, t := range c.Targets {
-		if t.Name == "" {
-			return fmt.Errorf("target name is required")
+		if err := ValidateTarget(t); err != nil {
+			return err
 		}
-		if t.URL == "" {
-			return fmt.Errorf("target %q: url is required", t.Name)
+		key := strings.ToLower(t.Name)
+		if seen[key] {
+			return fmt.Errorf("duplicate target name %q (names are case-insensitive)", t.Name)
 		}
-		if seen[t.Name] {
-			return fmt.Errorf("duplicate target name %q", t.Name)
+		seen[key] = true
+	}
+	return nil
+}
+
+// ValidateTarget checks one target after defaults were applied.
+func ValidateTarget(t Target) error {
+	name := strings.TrimSpace(t.Name)
+	if name == "" {
+		return fmt.Errorf("target name is required")
+	}
+	if name != t.Name {
+		return fmt.Errorf("target %q: name must not start or end with spaces", t.Name)
+	}
+	if len(t.Name) > 100 {
+		return fmt.Errorf("target %q: name is longer than 100 characters", t.Name)
+	}
+	if t.URL == "" {
+		return fmt.Errorf("target %q: url is required", t.Name)
+	}
+	if err := checkHTTPURL(t.URL); err != nil {
+		return fmt.Errorf("target %q: %w", t.Name, err)
+	}
+	if t.Interval <= 0 || t.Timeout <= 0 {
+		return fmt.Errorf("target %q: interval and timeout must be > 0", t.Name)
+	}
+	if t.FailThreshold < 1 || t.OkThreshold < 1 {
+		return fmt.Errorf("target %q: fail_threshold and ok_threshold must be >= 1", t.Name)
+	}
+	for _, code := range t.ExpectStatus {
+		if code < 100 || code > 599 {
+			return fmt.Errorf("target %q: expect_status code %d is not an HTTP status", t.Name, code)
 		}
-		seen[t.Name] = true
-		if t.SSLWarnDays < 0 {
-			return fmt.Errorf("target %q: ssl_warn_days must be >= 0", t.Name)
-		}
-		if t.SSLWarnDays > 0 {
-			u, err := url.Parse(t.URL)
-			if err != nil || u.Scheme != "https" {
-				return fmt.Errorf("target %q: ssl_warn_days requires an https url", t.Name)
-			}
-		}
+	}
+	if t.MaxLatencyMS < 0 {
+		return fmt.Errorf("target %q: max_latency_ms must be >= 0", t.Name)
+	}
+	if t.SSLWarnDays < 0 {
+		return fmt.Errorf("target %q: ssl_warn_days must be >= 0", t.Name)
+	}
+	if t.SSLWarnDays > 0 && !strings.HasPrefix(strings.ToLower(t.URL), "https://") {
+		return fmt.Errorf("target %q: ssl_warn_days requires an https url", t.Name)
+	}
+	if t.Remind < 0 {
+		return fmt.Errorf("target %q: remind_every must be >= 0", t.Name)
+	}
+	return nil
+}
+
+func checkHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("url must start with http:// or https://")
+	}
+	if u.Host == "" {
+		return fmt.Errorf("url has no host")
 	}
 	return nil
 }
