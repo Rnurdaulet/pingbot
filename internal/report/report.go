@@ -2,13 +2,13 @@ package report
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Rnurdaulet/pingbot/internal/config"
+	"github.com/Rnurdaulet/pingbot/internal/redact"
 	"github.com/Rnurdaulet/pingbot/internal/store"
 )
 
@@ -145,6 +145,9 @@ func FormatIncidents(incidents []store.IncidentRow, limit int) string {
 		dur := time.Since(inc.StartedAt).Round(time.Second)
 		if inc.EndedAt != nil {
 			end = inc.EndedAt.UTC().Format("15:04")
+			if !sameDay(inc.StartedAt, *inc.EndedAt) {
+				end = inc.EndedAt.UTC().Format("2006-01-02 15:04")
+			}
 			dur = inc.EndedAt.Sub(inc.StartedAt).Round(time.Second)
 		}
 		fmt.Fprintf(&b, "\n🔴 %s down\n  %s → %s (%s)",
@@ -159,6 +162,12 @@ func FormatIncidents(incidents []store.IncidentRow, limit int) string {
 		b.WriteByte('\n')
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func sameDay(a, b time.Time) bool {
+	ay, am, ad := a.UTC().Date()
+	by, bm, bd := b.UTC().Date()
+	return ay == by && am == bm && ad == bd
 }
 
 // FormatInfo renders a redacted config summary safe for Telegram.
@@ -232,29 +241,8 @@ func FormatInfo(cfg *config.Config) string {
 	return b.String()
 }
 
-func RedactURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" {
-		return "***"
-	}
-	if u.User != nil {
-		u.User = url.UserPassword("***", "***")
-	}
-	// Drop query/fragment — often contains tokens.
-	u.RawQuery = ""
-	u.Fragment = ""
-	if u.Path != "" && u.Path != "/" {
-		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		for i, p := range parts {
-			// Long path segments are often tokens/UUIDs (e.g. healthchecks.io).
-			if len(p) >= 16 {
-				parts[i] = "***"
-			}
-		}
-		u.Path = "/" + strings.Join(parts, "/")
-	}
-	return u.String()
-}
+// RedactURL masks credentials, query and token-like path segments.
+func RedactURL(raw string) string { return redact.URL(raw) }
 
 func RedactHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {

@@ -1,6 +1,18 @@
 # Caddy obtains a TLS certificate for the domain automatically.
 # pingbot must be on the same Docker network (proxy).
+# Set server.trust_proxy: true in config.yaml so login rate limiting sees
+# the real client address.
 
 status.example.com {
 	reverse_proxy pingbot:8080
 }
+
+# Or under a path on an existing site (the prefix is stripped before
+# pingbot sees the request; the UI uses relative URLs, so this just works):
+#
+# example.com {
+# 	redir /pingbot /pingbot/
+# 	handle_path /pingbot/* {
+# 		reverse_proxy pingbot:8080
+# 	}
+# }

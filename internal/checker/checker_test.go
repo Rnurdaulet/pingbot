@@ -244,3 +244,22 @@ func TestCheckFollowRedirects(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckErrorDoesNotLeakQuery(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	addr := srv.URL
+	srv.Close() // closed port: the request fails with a *url.Error
+
+	r := New().Check(context.Background(), config.Target{
+		Name: "t", URL: addr + "/health?token=s3cret", Method: http.MethodGet,
+		ExpectStatus: []int{200}, Timeout: config.Duration(2 * time.Second),
+	})
+	if r.Status != Fail {
+		t.Fatalf("status = %v, want Fail", r.Status)
+	}
+	if strings.Contains(r.Err, "s3cret") {
+		t.Fatalf("query secret leaked into error: %q", r.Err)
+	}
+}

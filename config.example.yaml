@@ -3,6 +3,12 @@ server:
   # When set, /api/* requires "Authorization: Bearer <token>".
   # Leave empty for internal-network deployments without auth.
   api_token: ${PINGBOT_API_TOKEN}
+  # Web interface at "/" (login required; first account via a setup token
+  # printed in the log). false = API and /healthz only.
+  ui: true
+  # Behind Nginx/Caddy/Traefik: take the client IP from X-Forwarded-For for
+  # login rate limiting. Leave false when pingbot is reachable directly.
+  trust_proxy: false
 
 telegram:
   bot_token: ${TELEGRAM_BOT_TOKEN}
@@ -20,17 +26,28 @@ heartbeat:
 storage:
   driver: sqlite
   path: data/pingbot.db
+  retention: 720h   # keep per-check history (charts) for 30 days
 
 # Or PostgreSQL (use sslmode=require in production):
 # storage:
 #   driver: postgres
 #   dsn: ${DATABASE_URL}   # postgres://user:pass@host:5432/pingbot?sslmode=require
 
+# Before a target is marked DOWN, pingbot checks that its own network works.
+# Failures while pingbot itself is offline are ignored.
+network_check:
+  enabled: true
+  # urls: [https://api.telegram.org, https://1.1.1.1]
+
 defaults:
   interval: 30s
   timeout: 5s
   fail_threshold: 3   # consecutive fails before DOWN alert
   ok_threshold: 2     # consecutive oks before UP alert
+  ssl_warn_days: 14   # https targets: warn when the cert expires within N days; 0 = off
+  remind_every: 6h    # repeat the DOWN alert while it lasts; 0s = off
+  flap_threshold: 6   # this many state changes within flap_window → one FLAPPING alert, then quiet
+  flap_window: 1h
 
 targets:
   - name: api-health
@@ -41,7 +58,7 @@ targets:
     expect_status: [200]
     # follow_redirects: false  # default true; false when unset and expect_status includes a 3xx
     max_latency_ms: 1000
-    ssl_warn_days: 14   # degraded when cert expires within N days; 0/omit = off
+    ssl_warn_days: 7    # overrides defaults.ssl_warn_days; 0 = off
 
   - name: create-ping
     url: https://api.example.com/ping

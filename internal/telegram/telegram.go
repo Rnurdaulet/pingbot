@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rnurdaulet/pingbot/internal/redact"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 )
 
@@ -48,19 +49,58 @@ func (c *Client) Send(text string) error {
 	return c.SendMessage(state.Message{Text: text})
 }
 
-// SendMessage implements state.Notifier.
+// SendMessage implements state.Notifier. Text over Telegram's 4096-character
+// limit is sent as several messages split at line breaks; buttons go on the last.
 func (c *Client) SendMessage(msg state.Message) error {
-	payload := map[string]any{
-		"chat_id": c.chatID,
-		"text":    msg.Text,
+	parts := SplitText(msg.Text, maxMessageRunes)
+	for i, part := range parts {
+		payload := map[string]any{
+			"chat_id": c.chatID,
+			"text":    part,
+		}
+		if msg.HTML {
+			payload["parse_mode"] = "HTML"
+		}
+		if len(msg.Buttons) > 0 && i == len(parts)-1 {
+			payload["reply_markup"] = buildInlineKeyboard(msg.Buttons)
+		}
+		if err := c.postJSON("sendMessage", payload); err != nil {
+			return err
+		}
 	}
-	if msg.HTML {
-		payload["parse_mode"] = "HTML"
+	return nil
+}
+
+// maxMessageRunes leaves headroom under Telegram's 4096 limit.
+const maxMessageRunes = 4000
+
+// SplitText cuts s into chunks of at most limit runes, preferring line
+// breaks. pingbot's HTML tags never span lines, so line splits keep HTML valid.
+func SplitText(s string, limit int) []string {
+	if len([]rune(s)) <= limit {
+		return []string{s}
 	}
-	if len(msg.Buttons) > 0 {
-		payload["reply_markup"] = buildInlineKeyboard(msg.Buttons)
+	var parts []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			parts = append(parts, strings.TrimRight(string(cur), "\n"))
+			cur = cur[:0]
+		}
 	}
-	return c.postJSON("sendMessage", payload)
+	for _, line := range strings.SplitAfter(s, "\n") {
+		r := []rune(line)
+		if len(cur)+len(r) > limit {
+			flush()
+		}
+		for len(r) > limit { // a single over-long line is hard-split
+			parts = append(parts, string(r[:limit]))
+			r = r[limit:]
+		}
+		cur = append(cur, r...)
+	}
+	flush()
+	return parts
 }
 
 func buildInlineKeyboard(rows [][]state.Button) map[string]any {
@@ -141,9 +181,9 @@ func (c *Client) postJSON(method string, payload any) error {
 		status, respBody, reqErr := c.doPost(apiURL, body)
 		switch {
 		case reqErr != nil:
-			lastErr = fmt.Errorf("telegram %s: %w", method, reqErr)
+			lastErr = fmt.Errorf("telegram %s: %s", method, redact.Error(reqErr))
 		case status != http.StatusOK:
-			lastErr = fmt.Errorf("telegram %s status %d: %s", method, status, respBody)
+			lastErr = &APIError{Method: method, Status: status, Body: string(respBody)}
 		default:
 			return nil
 		}
@@ -163,6 +203,23 @@ func (c *Client) doPost(apiURL string, body []byte) (int, []byte, error) {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	return resp.StatusCode, b, nil
+}
+
+// APIError is a non-200 answer from the Bot API.
+type APIError struct {
+	Method string
+	Status int
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("telegram %s status %d: %s", e.Method, e.Status, redact.Text(e.Body))
+}
+
+// Permanent reports whether retrying cannot help (bad request, bad token,
+// bot removed from the chat). 429 and 5xx are temporary.
+func (e *APIError) Permanent() bool {
+	return e.Status >= 400 && e.Status < 500 && e.Status != http.StatusTooManyRequests
 }
 
 func retryable(status int, reqErr error) bool {
@@ -239,12 +296,13 @@ func (c *Client) GetUpdates(ctx context.Context, offset, timeoutSec int) ([]Upda
 	apiURL := fmt.Sprintf("%s/bot%s/getUpdates?%s", c.apiBase(), c.token, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, redact.Wrap(err)
 	}
 
 	resp, err := c.long.Do(req)
 	if err != nil {
-		return nil, err
+		// The request URL carries the bot token.
+		return nil, redact.Wrap(err)
 	}
 	defer resp.Body.Close()
 
@@ -253,7 +311,7 @@ func (c *Client) GetUpdates(ctx context.Context, offset, timeoutSec int) ([]Upda
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("telegram getUpdates status %d: %s", resp.StatusCode, body)
+		return nil, &APIError{Method: "getUpdates", Status: resp.StatusCode, Body: string(body)}
 	}
 
 	var parsed getUpdatesResponse

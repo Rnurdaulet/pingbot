@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -95,7 +96,8 @@ var migrations = map[string][]string{
 }
 
 func (s *Store) migrate() error {
-	for _, stmt := range migrations[s.driver] {
+	stmts := append(append([]string{}, migrations[s.driver]...), uiMigrations[s.driver]...)
+	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
@@ -254,3 +256,6 @@ func (s *Store) RecentDowns(limit int) ([]IncidentRow, error) {
 func (s *Store) Close() error {
 	return s.db.Close()
 }
+
+// Ping checks the database connection (for /healthz).
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }

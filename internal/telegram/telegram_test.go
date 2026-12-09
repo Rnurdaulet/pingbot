@@ -213,3 +213,36 @@ func TestGetUpdatesBaseURL(t *testing.T) {
 		t.Fatalf("path %q", path)
 	}
 }
+
+func TestSplitText(t *testing.T) {
+	t.Parallel()
+	if got := SplitText("short", 10); len(got) != 1 || got[0] != "short" {
+		t.Fatalf("short text: %v", got)
+	}
+	lines := strings.Repeat("line-of-text\n", 10) // 13 runes per line
+	parts := SplitText(lines, 30)
+	for _, p := range parts {
+		if len([]rune(p)) > 30 {
+			t.Fatalf("part over limit: %q", p)
+		}
+		if strings.HasPrefix(p, "\n") || strings.Contains(p, "ine-of-text\nl") && strings.HasSuffix(p, "-") {
+			t.Fatalf("bad split: %q", p)
+		}
+	}
+	if strings.Join(parts, "\n") != strings.TrimRight(lines, "\n") {
+		t.Fatalf("content changed: %q", parts)
+	}
+	long := strings.Repeat("ж", 25)
+	if parts := SplitText(long, 10); len(parts) != 3 || parts[2] != "жжжжж" {
+		t.Fatalf("hard split by runes: %q", parts)
+	}
+}
+
+func TestAPIErrorPermanent(t *testing.T) {
+	t.Parallel()
+	for status, want := range map[int]bool{400: true, 403: true, 429: false, 502: false} {
+		if got := (&APIError{Status: status}).Permanent(); got != want {
+			t.Errorf("status %d permanent=%v want %v", status, got, want)
+		}
+	}
+}

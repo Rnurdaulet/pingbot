@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -33,9 +34,9 @@ func TestValidateSSLWarnDays(t *testing.T) {
 			Telegram: Telegram{BotToken: "t", ChatID: "1"},
 			Storage:  Storage{Driver: "sqlite", Path: "data/pingbot.db"},
 			Targets: []Target{{
-				Name:        "t1",
-				URL:         url,
-				SSLWarnDays: days,
+				Name:    "t1",
+				URL:     url,
+				SSLWarn: &days,
 			}},
 		}
 	}
@@ -139,5 +140,117 @@ targets:
 	}
 	if !cfg.Targets[2].FollowRedirectsEnabled() {
 		t.Fatal("explicit true should follow")
+	}
+}
+
+func TestExpandEnvOnlyBraces(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{"TOKEN": "abc"}
+	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+
+	tests := map[string]string{
+		"Bearer ${TOKEN}":                      "Bearer abc",
+		"pa$$word $HOME $1":                    "pa$$word $HOME $1",
+		"${MISSING}x":                          "x",
+		"${not-a-var} ${TOKEN":                 "${not-a-var} ${TOKEN",
+		"a: ${TOKEN}\n  # dsn: ${TOKEN}\nb: 1": "a: abc\n  # dsn: ${TOKEN}\nb: 1",
+	}
+	for in, want := range tests {
+		if got := ExpandEnv(in, lookup); got != want {
+			t.Errorf("ExpandEnv(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+const minimalYAML = `
+telegram: {bot_token: t, chat_id: "1"}
+targets:
+  - name: a
+    url: https://example.com/
+`
+
+func TestParseDefaults(t *testing.T) {
+	t.Parallel()
+	cfg, err := Parse([]byte(minimalYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := cfg.Targets[0]
+	if tg.SSLWarnDays != 14 {
+		t.Errorf("https target ssl_warn_days = %d, want default 14", tg.SSLWarnDays)
+	}
+	if tg.Remind != 6*time.Hour {
+		t.Errorf("remind = %s, want 6h", tg.Remind)
+	}
+	if tg.FlapLimit != 6 || tg.FlapWindow != time.Hour {
+		t.Errorf("flap = %d/%s", tg.FlapLimit, tg.FlapWindow)
+	}
+	if !cfg.NetworkCheck.IsEnabled() || len(cfg.NetworkCheck.URLs) == 0 {
+		t.Error("network check should be on with default urls")
+	}
+	if !cfg.Server.UIEnabled() {
+		t.Error("ui should default on")
+	}
+}
+
+func TestParseOptOuts(t *testing.T) {
+	t.Parallel()
+	cfg, err := Parse([]byte(`
+telegram: {bot_token: t, chat_id: "1"}
+defaults: {remind_every: 0s, flap_threshold: 0, ssl_warn_days: 0}
+targets:
+  - {name: a, url: "https://example.com/"}
+  - {name: b, url: "http://example.com/", method: post}
+  - {name: c, url: "https://example.com/", ssl_warn_days: 30, remind_every: 1h}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := cfg.Targets[0], cfg.Targets[1], cfg.Targets[2]
+	if a.SSLWarnDays != 0 || a.Remind != 0 || a.FlapLimit != 0 {
+		t.Errorf("opt-outs ignored: %+v", a)
+	}
+	if b.SSLWarnDays != 0 || b.Method != "POST" {
+		t.Errorf("http target: ssl=%d method=%s", b.SSLWarnDays, b.Method)
+	}
+	if c.SSLWarnDays != 30 || c.Remind != time.Hour {
+		t.Errorf("per-target overrides: ssl=%d remind=%s", c.SSLWarnDays, c.Remind)
+	}
+}
+
+func TestParseUnknownFieldWarnsButLoads(t *testing.T) {
+	t.Parallel()
+	cfg, err := Parse([]byte(minimalYAML + "    expect_satus: [201]\n"))
+	if err != nil {
+		t.Fatalf("unknown field must not fail: %v", err)
+	}
+	if got := cfg.Targets[0].ExpectStatus; len(got) != 1 || got[0] != 200 {
+		t.Fatalf("expect_status = %v", got)
+	}
+	if _, err := Parse([]byte("targets: [")); err == nil {
+		t.Fatal("broken yaml must fail")
+	}
+}
+
+func TestValidateTargetErrors(t *testing.T) {
+	t.Parallel()
+	tests := map[string]string{
+		"url: ftp://example.com/": "http:// or https://",
+		"url: https://":           "no host",
+		"url: https://example.com/\n    fail_threshold: -1":  "fail_threshold",
+		"url: https://example.com/\n    expect_status: [99]": "expect_status",
+		"url: https://example.com/\n    max_latency_ms: -5":  "max_latency_ms",
+		"url: https://example.com/\n    interval: -1s":       "interval",
+	}
+	for body, want := range tests {
+		_, err := Parse([]byte("telegram: {bot_token: t, chat_id: \"1\"}\ntargets:\n  - name: a\n    " + body + "\n"))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want error containing %q", body, err, want)
+		}
+	}
+
+	_, err := Parse([]byte(minimalYAML + "  - name: A\n    url: https://example.org/\n"))
+	if err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("case-insensitive duplicate: %v", err)
 	}
 }

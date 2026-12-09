@@ -1,0 +1,928 @@
+// pingbot web UI. Plain JS, no build step, no third-party code.
+// All text goes through textContent: nothing from the server is parsed as HTML.
+"use strict";
+
+(function () {
+  const root = document.getElementById("app");
+  const toasts = document.getElementById("toasts");
+  const state = { user: null, version: "", info: null, timer: null, cleanup: [] };
+
+  // ---------- helpers ----------
+
+  const SVGNS = "http://www.w3.org/2000/svg";
+
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    setAttrs(el, attrs);
+    append(el, children);
+    return el;
+  }
+  function s(tag, attrs, ...children) {
+    const el = document.createElementNS(SVGNS, tag);
+    setAttrs(el, attrs);
+    append(el, children);
+    return el;
+  }
+  function setAttrs(el, attrs) {
+    if (!attrs) return;
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+      else if (k === "class") el.setAttribute("class", v);
+      else if (k === "dataset") Object.assign(el.dataset, v);
+      else if (k === "value") el.value = v;
+      else if (k === "checked") el.checked = !!v;
+      else el.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  function append(el, children) {
+    for (const c of children.flat(Infinity)) {
+      if (c === null || c === undefined || c === false) continue;
+      el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+  }
+
+  const ICONS = {
+    plus: "M12 5v14M5 12h14",
+    back: "M15 18l-6-6 6-6",
+    play: "M7 5l12 7-12 7z",
+    pause: "M8 5v14M16 5v14",
+    refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6",
+    edit: "M4 20h4L19 9l-4-4L4 16v4z",
+    trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
+    bell: "M6 16V11a6 6 0 1 1 12 0v5l2 2H4l2-2zM10 20a2 2 0 0 0 4 0",
+    bellOff: "M6 16V11a6 6 0 0 1 9.5-4.9M18 11v5l2 2H8M10 20a2 2 0 0 0 4 0M3 3l18 18",
+    sun: "M12 4V2M12 22v-2M4 12H2M22 12h-2M5.6 5.6 4.2 4.2M19.8 19.8l-1.4-1.4M5.6 18.4l-1.4 1.4M19.8 4.2l-1.4 1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+    moon: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z",
+    monitor: "M4 5h16v11H4zM9 20h6M12 16v4",
+    logout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
+    external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+  };
+  function icon(name) {
+    return s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+      s("path", { d: ICONS[name] }));
+  }
+
+  class APIError extends Error {
+    constructor(status, message) { super(message); this.status = status; }
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, credentials: "same-origin", headers: { "X-Pingbot": "1", Accept: "application/json" } };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, opts); // relative: works under any proxy prefix
+    } catch (e) {
+      throw new APIError(0, "pingbot is unreachable");
+    }
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+    if (!res.ok) {
+      const msg = (data && data.error) || res.status + " " + res.statusText;
+      if (res.status === 401 && !path.endsWith("/login") && state.user) {
+        state.user = null;
+        render();
+      }
+      throw new APIError(res.status, msg);
+    }
+    return data;
+  }
+
+  function toast(msg, kind) {
+    const t = h("div", { class: "toast" + (kind === "error" ? " error" : "") }, msg);
+    toasts.append(t);
+    setTimeout(() => t.remove(), kind === "error" ? 6000 : 3200);
+  }
+
+  const fmtDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const fmtTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+  const fmtDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  const fmtNum = new Intl.NumberFormat();
+
+  function dur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    const d = Math.floor(sec / 86400), hh = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    if (d) return d + "d " + hh + "h";
+    if (hh) return hh + "h " + m + "m";
+    if (m) return m + "m " + (sec % 60) + "s";
+    return sec + "s";
+  }
+  function ago(iso) {
+    if (!iso) return "—";
+    const sec = (Date.now() - new Date(iso).getTime()) / 1000;
+    return sec < 5 ? "just now" : dur(sec) + " ago";
+  }
+  // "720h0m0s" -> "30d", "6h0m0s" -> "6h", "1m30s" stays.
+  function prettyDur(v) {
+    if (v === null || v === undefined || v === "") return "";
+    let t = String(v).replace(/(\d)m0s$/, "$1m").replace(/(\d)h0m$/, "$1h");
+    const hrs = /^(\d+)h$/.exec(t);
+    if (hrs && +hrs[1] >= 24 && +hrs[1] % 24 === 0) t = +hrs[1] / 24 + "d";
+    return t;
+  }
+  function pct(v) { return v === null || v === undefined ? "—" : (v >= 99.995 ? "100" : v.toFixed(2)) + "%"; }
+  function ms(v) { return v === null || v === undefined ? "—" : fmtNum.format(v) + " ms"; }
+
+  const STATUS_LABEL = { up: "Up", down: "Down", degraded: "Degraded", paused: "Paused", pending: "Pending" };
+  function statusLabel(t) {
+    if (t.status === "degraded") return t.cause === "ssl" ? "Cert expiring" : "Slow";
+    return STATUS_LABEL[t.status] || t.status;
+  }
+  function badge(t) { return h("span", { class: "badge " + t.status }, h("span", { class: "dot " + t.status }), statusLabel(t)); }
+
+  function barClass(b) {
+    if (!b.n) return "";
+    if (b.fail === b.n) return "down";
+    if (b.fail) return "part";
+    if (b.slow) return "slow";
+    return "up";
+  }
+  function bars(list, opts) {
+    opts = opts || {};
+    const fmt = opts.daily ? fmtDay : fmtTime;
+    return h("div", { class: "bars" + (opts.tall ? " tall" : ""), role: "img", "aria-label": opts.label || "check history" },
+      list.map((b) => h("i", {
+        class: barClass(b),
+        title: fmt.format(new Date(b.t)) + " · " + (b.n ? b.n + " checks" + (b.fail ? ", " + b.fail + " failed" : "") + (b.slow ? ", " + b.slow + " slow" : "") : "no data"),
+      })));
+  }
+
+  function confirmDialog(title, text, okLabel, danger) {
+    return new Promise((resolve) => {
+      const dlg = h("dialog", { "aria-labelledby": "dlg-title" },
+        h("div", { class: "dlg-body" }, h("h2", { id: "dlg-title" }, title), h("p", { class: "muted" }, text)),
+        h("div", { class: "dlg-actions" },
+          h("button", { class: "btn", type: "button", onclick: () => dlg.close("cancel") }, "Cancel"),
+          h("button", { class: "btn " + (danger ? "danger" : "primary"), type: "button", onclick: () => dlg.close("ok") }, okLabel)));
+      dlg.addEventListener("close", () => { resolve(dlg.returnValue === "ok"); dlg.remove(); });
+      document.body.append(dlg);
+      dlg.showModal();
+    });
+  }
+
+  function busy(btn, fn) {
+    return async (ev) => {
+      if (ev) ev.preventDefault();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await fn(); } catch (e) { toast(e.message, "error"); } finally { btn.disabled = false; }
+    };
+  }
+
+  // ---------- theme ----------
+
+  function currentTheme() { return document.documentElement.dataset.theme || "system"; }
+  function cycleTheme() {
+    const next = { system: "light", light: "dark", dark: "system" }[currentTheme()];
+    if (next === "system") { delete document.documentElement.dataset.theme; localStorage.removeItem("pingbot-theme"); }
+    else { document.documentElement.dataset.theme = next; localStorage.setItem("pingbot-theme", next); }
+    render();
+  }
+
+  // ---------- routing ----------
+
+  function route() {
+    const hash = location.hash.startsWith("#/") ? location.hash.slice(1) : "/";
+    const parts = hash.split("/").filter(Boolean).map(decodeURIComponent);
+    return parts;
+  }
+  function go(path) { location.hash = "#" + path; }
+  function mLink(name, suffix) { return "#/m/" + encodeURIComponent(name) + (suffix || ""); }
+
+  window.addEventListener("hashchange", () => {
+    if (location.hash === "" || location.hash.startsWith("#/")) render();
+  });
+
+  function stopPage() {
+    clearInterval(state.timer);
+    state.timer = null;
+    state.cleanup.forEach((f) => f());
+    state.cleanup = [];
+  }
+
+  // Poll a page's data while it is shown; pause while the tab is hidden.
+  function poll(fn, every) {
+    state.timer = setInterval(() => { if (!document.hidden) fn(); }, every);
+  }
+
+  async function render() {
+    stopPage();
+    if (!state.user) {
+      let sess;
+      try { sess = await api("GET", "api/v1/session"); } catch (e) {
+        root.replaceChildren(h("div", { class: "auth" }, h("div", { class: "card" }, h("h1", {}, "Can't reach pingbot"), h("p", { class: "muted" }, e.message))));
+        return;
+      }
+      state.version = sess.version || "";
+      if (sess.user) state.user = sess.user;
+      else { root.replaceChildren(sess.setup_required ? setupView() : loginView()); focusFirst(); return; }
+    }
+    if (!state.info) { try { state.info = await api("GET", "api/v1/info"); } catch (e) { /* optional */ } }
+    const parts = route();
+    let page, nav = "monitors";
+    if (parts[0] === "m" && parts[1] && parts[2] === "edit") page = formView(parts[1]);
+    else if (parts[0] === "m" && parts[1]) page = detailView(parts[1]);
+    else if (parts[0] === "new") page = formView(null);
+    else if (parts[0] === "incidents") { page = incidentsView(); nav = "incidents"; }
+    else if (parts[0] === "status-page") { page = statusPageView(); nav = "status"; }
+    else if (parts[0] === "settings") { page = settingsView(); nav = "settings"; }
+    else page = dashboardView();
+    root.replaceChildren(shell(nav, page));
+    window.scrollTo(0, 0);
+  }
+
+  function focusFirst() {
+    const el = root.querySelector("input:not([type=hidden])");
+    if (el) el.focus();
+  }
+
+  function shell(active, page) {
+    const link = (key, href, label) => h("a", { href, "aria-current": active === key ? "page" : null }, label);
+    const theme = currentTheme();
+    return h("div", { class: "shell" },
+      h("header", { class: "topbar" },
+        h("div", { class: "topbar-in" },
+          h("a", { class: "brand", href: "#/" }, h("img", { src: "assets/favicon.svg", alt: "", width: 22, height: 22 }), h("span", { translate: "no" }, "pingbot")),
+          h("nav", { class: "nav", "aria-label": "Main" },
+            link("monitors", "#/", "Monitors"),
+            link("incidents", "#/incidents", "Incidents"),
+            link("status", "#/status-page", "Status page"),
+            link("settings", "#/settings", "Settings")),
+          h("div", { class: "spacer" }),
+          h("button", { class: "btn ghost icon", type: "button", onclick: cycleTheme, "aria-label": "Theme: " + theme, title: "Theme: " + theme },
+            icon(theme === "dark" ? "moon" : theme === "light" ? "sun" : "monitor")),
+          h("button", { class: "btn ghost icon", type: "button", "aria-label": "Sign out", title: "Sign out " + state.user.username, onclick: logout }, icon("logout")))),
+      h("main", { class: "main", id: "main", tabindex: "-1" }, page));
+  }
+
+  async function logout() {
+    try { await api("POST", "api/v1/logout"); } catch (e) { /* ignore */ }
+    state.user = null; state.info = null;
+    render();
+  }
+
+  // ---------- auth views ----------
+
+  function authCard(title, sub, form) {
+    return h("div", { class: "auth" }, h("div", { class: "card" },
+      h("img", { src: "assets/favicon.svg", alt: "", width: 32, height: 32 }),
+      h("h1", {}, title), h("p", { class: "muted" }, sub), form));
+  }
+
+  function field(label, input, hint) {
+    return h("label", { class: "field" }, label, input, hint ? h("span", { class: "hint" }, hint) : null);
+  }
+
+  function loginView() {
+    const user = h("input", { name: "username", autocomplete: "username", required: true, spellcheck: "false", autocapitalize: "none" });
+    const pass = h("input", { name: "password", type: "password", autocomplete: "current-password", required: true });
+    const err = h("p", { class: "field error", role: "alert" });
+    const btn = h("button", { class: "btn primary", type: "submit" }, "Sign in");
+    const form = h("form", {}, field("Username", user), field("Password", pass), err, btn);
+    form.addEventListener("submit", busy(btn, async () => {
+      err.textContent = "";
+      try {
+        const r = await api("POST", "api/v1/login", { username: user.value, password: pass.value });
+        state.user = r.user;
+        render();
+      } catch (e) { err.textContent = e.message; pass.select(); }
+    }));
+    return authCard("Sign in to pingbot", "Uptime monitoring with Telegram alerts.", form);
+  }
+
+  function setupView() {
+    const token = h("input", { name: "token", autocomplete: "off", required: true, spellcheck: "false", class: "mono" });
+    const user = h("input", { name: "username", autocomplete: "username", required: true, spellcheck: "false", autocapitalize: "none", value: "admin" });
+    const pass = h("input", { name: "password", type: "password", autocomplete: "new-password", required: true, minlength: 10 });
+    const pass2 = h("input", { name: "password2", type: "password", autocomplete: "new-password", required: true, minlength: 10 });
+    const err = h("p", { class: "field error", role: "alert" });
+    const btn = h("button", { class: "btn primary", type: "submit" }, "Create admin account");
+    const form = h("form", {},
+      field("Setup token", token, "Printed once in pingbot's log: docker logs pingbot | grep setup_token"),
+      field("Username", user), field("Password", pass, "At least 10 characters."), field("Repeat password", pass2), err, btn);
+    form.addEventListener("submit", busy(btn, async () => {
+      err.textContent = "";
+      if (pass.value !== pass2.value) { err.textContent = "Passwords do not match."; pass2.focus(); return; }
+      try {
+        const r = await api("POST", "api/v1/setup", { token: token.value, username: user.value, password: pass.value });
+        state.user = r.user;
+        render();
+      } catch (e) { err.textContent = e.message; }
+    }));
+    return authCard("Set up pingbot", "Create the first account for the web interface.", form);
+  }
+
+  // ---------- dashboard ----------
+
+  function dashboardView() {
+    const page = h("div", { class: "stack" });
+    const view = { filter: "all", q: "", data: null };
+    const listBox = h("div");
+    const head = h("div");
+    const stats = h("div", { class: "grid cols-4" });
+    const search = h("input", { type: "search", placeholder: "Search monitors…", "aria-label": "Search monitors", autocomplete: "off",
+      oninput: () => { view.q = search.value.trim().toLowerCase(); drawList(); } });
+    const filters = ["all", "down", "degraded", "up", "paused"];
+    const seg = h("div", { class: "seg", role: "group", "aria-label": "Filter by status" },
+      filters.map((f) => h("button", { type: "button", "aria-pressed": f === "all" ? "true" : "false",
+        onclick: (ev) => { view.filter = f; seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", b === ev.currentTarget)); drawList(); } },
+      f === "all" ? "All" : STATUS_LABEL[f])));
+
+    page.append(head, stats, h("section", { class: "card", "aria-label": "Monitors" }, h("div", { class: "toolbar" }, search, seg), listBox));
+
+    function drawHead() {
+      const d = view.data;
+      const actions = h("div", { class: "row wrap" });
+      if (d && d.muted_until) {
+        actions.append(h("span", { class: "badge degraded" }, "Alerts muted until " + fmtDateTime.format(new Date(d.muted_until))));
+        const un = h("button", { class: "btn", type: "button" }, icon("bell"), "Unmute");
+        un.addEventListener("click", busy(un, async () => { await api("DELETE", "api/v1/mute"); toast("Alerts unmuted"); load(); }));
+        actions.append(un);
+      } else {
+        actions.append(h("button", { class: "btn", type: "button", onclick: () => muteDialog(load) }, icon("bellOff"), "Mute alerts"));
+      }
+      actions.append(h("a", { class: "btn primary", href: "#/new" }, icon("plus"), "New monitor"));
+      const n = d ? d.targets.length : 0;
+      head.replaceChildren(h("div", { class: "page-head" },
+        h("div", {}, h("h1", {}, "Monitors"), h("p", { class: "sub" }, d ? n + (n === 1 ? " monitor" : " monitors") + " on " + d.host : "Loading…")),
+        actions));
+    }
+
+    function drawStats() {
+      const c = { up: 0, down: 0, degraded: 0, paused: 0 };
+      for (const t of view.data.targets) if (c[t.status] !== undefined) c[t.status]++;
+      const card = (label, value, cls) => h("div", { class: "card card-pad stat" }, h("div", { class: "label" }, label), h("div", { class: "value " + (cls || "") }, value));
+      stats.replaceChildren(card("Up", c.up), card("Down", c.down), card("Degraded", c.degraded), card("Paused", c.paused));
+    }
+
+    function drawList() {
+      const d = view.data;
+      if (!d) return;
+      let list = d.targets;
+      if (view.filter !== "all") list = list.filter((t) => t.status === view.filter);
+      if (view.q) list = list.filter((t) => t.name.toLowerCase().includes(view.q) || t.url.toLowerCase().includes(view.q));
+      if (!d.targets.length) {
+        listBox.replaceChildren(h("div", { class: "empty" }, h("h3", {}, "No monitors yet"),
+          h("p", {}, "Add one here, or list targets in config.yaml."), h("p", { style: "margin-top:14px" }, h("a", { class: "btn primary", href: "#/new" }, icon("plus"), "New monitor"))));
+        return;
+      }
+      if (!list.length) { listBox.replaceChildren(h("div", { class: "empty" }, "No monitors match.")); return; }
+      listBox.replaceChildren(h("ul", { class: "mon-list" }, list.map((t) => h("li", {},
+        h("a", { class: "mon", href: mLink(t.name) },
+          h("div", { class: "truncate" },
+            h("div", { class: "name" }, h("span", { class: "dot " + t.status, title: statusLabel(t) }), h("span", { class: "sr-only" }, statusLabel(t) + ": "),
+              h("span", { class: "truncate" }, t.name), t.source === "config" ? h("span", { class: "badge", title: "Defined in config.yaml" }, "yaml") : null,
+              t.flapping ? h("span", { class: "badge degraded" }, "flapping") : null),
+            h("div", { class: "url truncate" }, t.method + " " + t.url)),
+          h("div", { class: "bars-cell" }, bars(t.bars, { label: "Last 24 hours" })),
+          h("div", { class: "right" }, h("div", {}, pct(t.uptime["24h"])), h("div", { class: "muted small" }, "24h")),
+          h("div", { class: "right lat" }, h("div", {}, t.status === "down" || t.paused || t.last_error ? "—" : ms(t.latency_ms)), h("div", { class: "muted small" }, ago(t.last_check))))))));
+    }
+
+    async function load() {
+      try {
+        view.data = await api("GET", "api/v1/overview");
+        drawHead(); drawStats(); drawList();
+      } catch (e) {
+        if (!view.data) listBox.replaceChildren(h("div", { class: "empty" }, e.message));
+      }
+    }
+    drawHead();
+    listBox.append(h("div", { class: "empty" }, "Loading…"));
+    load();
+    poll(load, 15000);
+    return page;
+  }
+
+  function muteDialog(after) {
+    const custom = h("input", { placeholder: "e.g. 2h30m", "aria-label": "Custom duration", spellcheck: "false" });
+    const err = h("p", { class: "field error", role: "alert" });
+    const doMute = async (d) => {
+      try {
+        const r = await api("POST", "api/v1/mute", { duration: d });
+        toast("Alerts muted until " + fmtDateTime.format(new Date(r.muted_until)));
+        dlg.close(); after();
+      } catch (e) { err.textContent = e.message; }
+    };
+    const quick = ["30m", "1h", "4h", "24h"].map((d) => h("button", { class: "btn", type: "button", onclick: () => doMute(d) }, d));
+    const dlg = h("dialog", { "aria-labelledby": "mute-title" },
+      h("div", { class: "dlg-body" }, h("h2", { id: "mute-title" }, "Mute alerts"),
+        h("p", { class: "muted" }, "Telegram alerts pause for all monitors. Checks keep running; a summary is sent when the mute ends. Up to 7 days."),
+        h("div", { class: "row wrap" }, quick), h("div", { class: "row" }, custom, h("button", { class: "btn primary", type: "button", onclick: () => doMute(custom.value.trim()) }, "Mute")), err),
+      h("div", { class: "dlg-actions" }, h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Cancel")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+
+  // ---------- detail ----------
+
+  function detailView(name) {
+    const page = h("div", { class: "stack" }, h("div", { class: "empty" }, "Loading…"));
+    const view = { range: "24h", data: null, history: null };
+    const chartBox = h("div", { class: "chart" });
+
+    async function load() {
+      try {
+        view.data = await api("GET", "api/v1/targets/" + encodeURIComponent(name));
+        draw();
+      } catch (e) {
+        if (e.status === 404) page.replaceChildren(h("div", { class: "card empty" }, h("h3", {}, "Monitor not found"), h("p", {}, h("a", { href: "#/" }, "Back to monitors"))));
+        else if (!view.data) page.replaceChildren(h("div", { class: "card empty" }, e.message));
+      }
+      loadHistory();
+    }
+    async function loadHistory() {
+      try {
+        view.history = await api("GET", "api/v1/targets/" + encodeURIComponent(name) + "/history?range=" + view.range);
+        drawChart();
+      } catch (e) { /* keep old chart */ }
+    }
+
+    function draw() {
+      const d = view.data, t = d.summary;
+      const ui = t.source === "ui";
+      const actions = h("div", { class: "row wrap" });
+      const checkBtn = h("button", { class: "btn", type: "button" }, icon("refresh"), "Check now");
+      checkBtn.addEventListener("click", busy(checkBtn, async () => {
+        const r = await api("POST", "api/v1/targets/" + encodeURIComponent(t.name) + "/check");
+        toast(r.result === "fail" ? "Failed: " + (r.error || "status " + r.status_code) : (r.result === "slow" ? "Slow: " : "OK: ") + r.latency_ms + " ms" + (r.status_code ? " · " + r.status_code : ""), r.result === "fail" ? "error" : "");
+      }));
+      const pauseBtn = h("button", { class: "btn", type: "button" }, icon(t.paused ? "play" : "pause"), t.paused ? "Resume" : "Pause");
+      pauseBtn.addEventListener("click", busy(pauseBtn, async () => {
+        await api("POST", "api/v1/targets/" + encodeURIComponent(t.name) + "/pause", { paused: !t.paused });
+        toast(t.paused ? "Checks resumed" : "Checks paused");
+        load();
+      }));
+      actions.append(checkBtn, pauseBtn);
+      if (ui) {
+        actions.append(h("a", { class: "btn", href: mLink(t.name, "/edit") }, icon("edit"), "Edit"));
+        const del = h("button", { class: "btn danger", type: "button" }, icon("trash"), "Delete");
+        del.addEventListener("click", busy(del, async () => {
+          if (!(await confirmDialog("Delete " + t.name + "?", "The monitor, its check history and incidents are removed. This cannot be undone.", "Delete", true))) return;
+          await api("DELETE", "api/v1/targets/" + encodeURIComponent(t.name));
+          toast("Monitor deleted");
+          go("/");
+        }));
+        actions.append(del);
+      }
+
+      const notices = [];
+      if (t.status === "down" || t.status === "degraded") {
+        notices.push(h("div", { class: "alert " + t.status, role: "status" },
+          h("div", {}, h("strong", {}, statusLabel(t) + (t.since ? " for " + dur((Date.now() - new Date(t.since)) / 1000) : "")),
+            t.reason ? h("p", {}, t.reason) : null, t.last_error && t.last_error !== t.reason ? h("p", { class: "small" }, t.last_error) : null)));
+      }
+      if (t.flapping) notices.push(h("div", { class: "alert degraded" }, "Flapping: the state changes often, so alerts for this monitor are paused until it is stable."));
+      if (!ui) notices.push(h("div", { class: "alert info" }, "Defined in config.yaml. Edit it there and restart pingbot; you can still pause it here."));
+
+      const stat = (label, value, sub) => h("div", { class: "card card-pad stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "muted small" }, sub) : null);
+      const seg = h("div", { class: "seg", role: "group", "aria-label": "Time range" },
+        ["1h", "6h", "24h", "7d", "30d"].map((r) => h("button", { type: "button", "aria-pressed": r === view.range ? "true" : "false",
+          onclick: (ev) => { view.range = r; seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", b === ev.currentTarget)); loadHistory(); } }, r)));
+
+      page.replaceChildren(
+        h("div", {}, h("a", { class: "btn ghost sm", href: "#/" }, icon("back"), "Monitors")),
+        h("div", { class: "page-head" },
+          h("div", { style: "min-width:0" },
+            h("div", { class: "detail-title" }, h("h1", { class: "truncate" }, t.name), badge(t), !ui ? h("span", { class: "badge" }, "yaml") : null),
+            h("p", { class: "sub mono truncate" }, t.method + " " + t.url),
+            h("p", { class: "sub small" }, "Every " + t.interval + (t.last_check ? " · last check " + ago(t.last_check) : "") + (t.max_latency_ms ? " · slow above " + t.max_latency_ms + " ms" : ""))),
+          actions),
+        ...notices,
+        h("div", { class: "grid cols-4" },
+          stat("Uptime 24h", pct(t.uptime["24h"])), stat("Uptime 7 days", pct(t.uptime["7d"])),
+          stat("Uptime 30 days", pct(t.uptime["30d"])), stat("Avg response 24h", ms(t.avg_latency_24h), t.status_code ? "last status " + t.status_code : null)),
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Response time"), seg), h("div", { class: "card-pad" }, chartBox)),
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Last 24 hours")),
+          h("div", { class: "card-pad" }, bars(t.bars, { tall: true, label: "Last 24 hours, 30 minute slots" }), h("div", { class: "bars-legend" }, h("span", {}, "24h ago"), h("span", {}, "now")))),
+        h("div", { class: "grid cols-2" }, incidentsCard(d.incidents), checksCard(d.checks)));
+      drawChart();
+    }
+
+    function incidentsCard(list) {
+      return h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Incidents, 30 days")),
+        list.length ? h("div", { class: "table-wrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Started"), h("th", {}, "Duration"))),
+          h("tbody", {}, list.slice(0, 20).map((i) => h("tr", {},
+            h("td", {}, h("span", { class: "badge " + i.kind }, i.kind === "down" ? "Down" : "Degraded")),
+            h("td", {}, fmtDateTime.format(new Date(i.started_at)), i.reason ? h("div", { class: "muted small" }, i.reason) : null),
+            h("td", { class: "num" }, dur(i.seconds), i.ended_at ? null : h("div", { class: "small", style: "color:var(--down)" }, "ongoing")))))))
+          : h("div", { class: "empty" }, "No incidents in the last 30 days."));
+    }
+
+    function checksCard(list) {
+      const res = ["ok", "slow", "fail"];
+      return h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Recent checks")),
+        list.length ? h("div", { class: "table-wrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Time"), h("th", {}, "Result"), h("th", {}, "Code"), h("th", {}, "Latency"))),
+          h("tbody", {}, list.slice(0, 20).map((c) => h("tr", {},
+            h("td", { class: "num" }, fmtTime.format(new Date(c.at))),
+            h("td", {}, h("span", { class: "badge " + (c.result === 2 ? "down" : c.result === 1 ? "degraded" : "up") }, res[c.result] || "?"),
+              c.error ? h("div", { class: "muted small", style: "overflow-wrap:anywhere" }, c.error) : null),
+            h("td", { class: "num" }, c.code || "—"),
+            h("td", { class: "num" }, c.result === 2 ? "—" : ms(c.latency_ms)))))))
+          : h("div", { class: "empty" }, "No checks recorded yet."));
+    }
+
+    function drawChart() {
+      if (!view.history || !view.data) return;
+      drawLatencyChart(chartBox, view.history, view.data.summary.max_latency_ms);
+    }
+
+    const onResize = debounce(drawChart, 150);
+    window.addEventListener("resize", onResize);
+    state.cleanup.push(() => window.removeEventListener("resize", onResize));
+    load();
+    poll(load, 20000);
+    return page;
+  }
+
+  function debounce(fn, wait) {
+    let t;
+    return () => { clearTimeout(t); t = setTimeout(fn, wait); };
+  }
+
+  function niceMax(v) {
+    if (v <= 0) return 100;
+    const p = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+    return 10 * p;
+  }
+
+  function drawLatencyChart(box, hist, limit) {
+    const W = Math.max(300, box.clientWidth || 600), H = 220, L = 52, R = 8, T = 10, B = 24;
+    const pts = hist.buckets;
+    const withData = pts.filter((b) => b.n > b.fail);
+    if (!pts.length || !pts.some((b) => b.n)) {
+      box.replaceChildren(h("div", { class: "empty" }, "No checks in this range yet."));
+      return;
+    }
+    let max = 0;
+    for (const b of withData) max = Math.max(max, b.avg_ms);
+    if (limit) max = Math.max(max, limit);
+    max = niceMax(max * 1.1);
+    const step = (W - L - R) / pts.length;
+    const x = (i) => L + i * step + step / 2;
+    const y = (v) => T + (H - T - B) * (1 - v / max);
+
+    const svg = s("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img", "aria-label": "Average response time, " + hist.range });
+    for (let i = 0; i <= 4; i++) {
+      const v = (max / 4) * i, yy = y(v);
+      svg.append(s("line", { class: "grid-line", x1: L, x2: W - R, y1: yy, y2: yy }),
+        s("text", { class: "axis", x: L - 8, y: yy + 4, "text-anchor": "end" }, v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + "s" : Math.round(v) + "ms"));
+    }
+    pts.forEach((b, i) => {
+      if (b.fail) svg.append(s("rect", { class: "fail", x: L + i * step, y: T, width: Math.max(1, step), height: H - T - B, opacity: Math.max(0.35, b.fail / b.n) }));
+    });
+    if (limit) svg.append(s("line", { class: "limit", x1: L, x2: W - R, y1: y(limit), y2: y(limit) }));
+
+    // Line with gaps where there is no data.
+    let d = "", area = "", seg = [];
+    const dots = [];
+    const flush = () => {
+      if (seg.length === 1) dots.push(seg[0]); // a lone point has no line to draw
+      if (seg.length) {
+        d += seg.map((p, k) => (k ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("");
+        area += "M" + seg[0][0].toFixed(1) + " " + y(0) + seg.map((p) => "L" + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("") + "L" + seg[seg.length - 1][0].toFixed(1) + " " + y(0) + "Z";
+      }
+      seg = [];
+    };
+    pts.forEach((b, i) => { if (b.n > b.fail) seg.push([x(i), y(b.avg_ms)]); else flush(); });
+    flush();
+    svg.append(s("path", { class: "area", d: area }), s("path", { class: "line", d }));
+    for (const p of dots) svg.append(s("circle", { cx: p[0], cy: p[1], r: 3, fill: "var(--up)" }));
+
+    const longRange = hist.step_s >= 3600;
+    const fmt = longRange ? fmtDay : fmtTime;
+    const ticks = Math.min(6, pts.length);
+    for (let k = 0; k < ticks; k++) {
+      const i = Math.round((k * (pts.length - 1)) / Math.max(1, ticks - 1));
+      svg.append(s("text", { class: "axis", x: x(i), y: H - 6, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle" }, fmt.format(new Date(pts[i].t))));
+    }
+
+    const cursor = s("line", { class: "cursor", y1: T, y2: H - B, visibility: "hidden" });
+    svg.append(cursor);
+    const tip = h("div", { class: "tip", hidden: true });
+    svg.addEventListener("pointermove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const px = ((ev.clientX - rect.left) / rect.width) * W;
+      const i = Math.min(pts.length - 1, Math.max(0, Math.floor((px - L) / step)));
+      const b = pts[i];
+      cursor.setAttribute("x1", x(i)); cursor.setAttribute("x2", x(i)); cursor.setAttribute("visibility", "visible");
+      const when = (longRange ? fmtDateTime : fmtTime).format(new Date(b.t));
+      tip.replaceChildren(h("div", { class: "muted" }, when),
+        b.n ? h("div", {}, (b.n > b.fail ? "avg " + fmtNum.format(b.avg_ms) + " ms · max " + fmtNum.format(b.max_ms) + " ms" : "all failed")) : h("div", {}, "no data"),
+        b.fail ? h("div", { style: "color:var(--down)" }, b.fail + " of " + b.n + " failed") : null);
+      tip.hidden = false;
+      const left = (x(i) / W) * rect.width;
+      tip.style.left = Math.min(rect.width - 170, Math.max(0, left + 10)) + "px";
+      tip.style.top = "8px";
+    });
+    svg.addEventListener("pointerleave", () => { cursor.setAttribute("visibility", "hidden"); tip.hidden = true; });
+    box.replaceChildren(svg, tip);
+  }
+
+  // ---------- create / edit ----------
+
+  const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+  function formView(name) {
+    const page = h("div", { class: "stack" }, h("div", { class: "empty" }, "Loading…"));
+    const editing = !!name;
+    (async () => {
+      let spec = { name: "", url: "https://", method: "GET", expect_status: [200], headers: {}, body: "" };
+      if (editing) {
+        try {
+          const d = await api("GET", "api/v1/targets/" + encodeURIComponent(name));
+          if (d.summary.source !== "ui") { go("/m/" + encodeURIComponent(name)); return; }
+          spec = d.spec;
+        } catch (e) { page.replaceChildren(h("div", { class: "card empty" }, e.message)); return; }
+      }
+      page.replaceChildren(buildForm(spec, editing ? name : null));
+      focusFirst();
+    })();
+    return page;
+  }
+
+  function buildForm(spec, originalName) {
+    const def = (state.info && state.info.defaults) || {};
+    const lim = (state.info && state.info.limits) || {};
+    const durStr = (v) => (v ? String(v).replace(/(\d)m0s$/, "$1m").replace(/(\d)h0m$/, "$1h") : "");
+    const f = {
+      name: h("input", { value: spec.name, required: true, maxlength: 100, autocomplete: "off", placeholder: "api-health" }),
+      url: h("input", { value: spec.url, required: true, type: "url", inputmode: "url", autocomplete: "off", spellcheck: "false", placeholder: "https://example.com/health" }),
+      method: h("select", {}, METHODS.map((m) => h("option", { value: m, selected: m === (spec.method || "GET") }, m))),
+      expect: h("input", { value: (spec.expect_status || [200]).join(", "), inputmode: "numeric", placeholder: "200", autocomplete: "off" }),
+      interval: h("input", { value: durStr(spec.interval), placeholder: def.interval || "30s", autocomplete: "off", spellcheck: "false" }),
+      timeout: h("input", { value: durStr(spec.timeout), placeholder: def.timeout || "5s", autocomplete: "off", spellcheck: "false" }),
+      latency: h("input", { value: spec.max_latency_ms || "", type: "number", min: 0, inputmode: "numeric", placeholder: "off" }),
+      fail: h("input", { value: spec.fail_threshold || "", type: "number", min: 1, inputmode: "numeric", placeholder: String(def.fail_threshold || 3) }),
+      ok: h("input", { value: spec.ok_threshold || "", type: "number", min: 1, inputmode: "numeric", placeholder: String(def.ok_threshold || 2) }),
+      follow: h("select", {},
+        h("option", { value: "", selected: spec.follow_redirects === null || spec.follow_redirects === undefined }, "Automatic"),
+        h("option", { value: "true", selected: spec.follow_redirects === true }, "Follow"),
+        h("option", { value: "false", selected: spec.follow_redirects === false }, "Don't follow")),
+      ssl: h("input", { value: spec.ssl_warn_days === null || spec.ssl_warn_days === undefined ? "" : spec.ssl_warn_days, type: "number", min: 0, inputmode: "numeric", placeholder: def.ssl_warn_days === 0 ? "off" : String(def.ssl_warn_days ?? 14) }),
+      remind: h("input", { value: durStr(spec.remind_every), placeholder: def.remind_every ? durStr(def.remind_every) : "6h", autocomplete: "off", spellcheck: "false" }),
+      body: h("textarea", { spellcheck: "false", placeholder: '{"ping": true}' }, spec.body || ""),
+    };
+    // When editing, the loaded values follow redirects explicitly; keep them.
+    const headerRows = h("div", { class: "stack", style: "gap:8px" });
+    const addHeader = (k, v) => {
+      const key = h("input", { value: k || "", placeholder: "Authorization", "aria-label": "Header name", autocomplete: "off", spellcheck: "false" });
+      const val = h("input", { value: v || "", placeholder: "Bearer …", "aria-label": "Header value", autocomplete: "off", spellcheck: "false" });
+      const row = h("div", { class: "kv" }, key, val, h("button", { class: "btn ghost icon", type: "button", "aria-label": "Remove header", onclick: () => row.remove() }, icon("trash")));
+      headerRows.append(row);
+    };
+    Object.entries(spec.headers || {}).forEach(([k, v]) => addHeader(k, v));
+
+    const bodyField = field("Request body", f.body, "Sent as is. Set Content-Type in headers.");
+    const syncBody = () => { bodyField.hidden = ["GET", "HEAD", "OPTIONS"].includes(f.method.value) && !f.body.value; };
+    f.method.addEventListener("change", syncBody);
+    syncBody();
+
+    const err = h("div", { role: "alert" });
+    const testOut = h("div", { role: "status" });
+
+    function collect() {
+      const headers = {};
+      headerRows.querySelectorAll(".kv").forEach((row) => {
+        const [k, v] = row.querySelectorAll("input");
+        if (k.value.trim()) headers[k.value.trim()] = v.value;
+      });
+      const codes = f.expect.value.split(/[\s,]+/).filter(Boolean).map(Number);
+      if (codes.some((c) => !Number.isInteger(c))) throw new Error("Expected status: numbers separated by commas.");
+      const num = (el) => (el.value === "" ? 0 : Number(el.value));
+      const t = {
+        name: f.name.value.trim(), url: f.url.value.trim(), method: f.method.value, expect_status: codes,
+        interval: f.interval.value.trim(), timeout: f.timeout.value.trim(),
+        max_latency_ms: num(f.latency), fail_threshold: num(f.fail), ok_threshold: num(f.ok),
+        follow_redirects: f.follow.value === "" ? null : f.follow.value === "true",
+        ssl_warn_days: f.ssl.value === "" ? null : Number(f.ssl.value),
+        headers, body: f.body.value,
+      };
+      if (f.remind.value.trim()) t.remind_every = f.remind.value.trim();
+      return t;
+    }
+
+    const testBtn = h("button", { class: "btn", type: "button" }, "Test");
+    testBtn.addEventListener("click", busy(testBtn, async () => {
+      err.replaceChildren(); testOut.replaceChildren(h("span", { class: "muted" }, "Checking…"));
+      try {
+        const r = await api("POST", "api/v1/test", collect());
+        const cls = r.result === "fail" ? "down" : r.result === "slow" ? "degraded" : "ok";
+        testOut.replaceChildren(h("div", { class: "alert " + cls },
+          h("div", {}, h("strong", {}, r.result === "fail" ? "Check failed" : r.result === "slow" ? "Works, but slow" : "Works"),
+            h("p", { class: "small" }, [r.status_code ? "HTTP " + r.status_code : null, r.result !== "fail" ? r.latency_ms + " ms" : null].filter(Boolean).join(" · ")),
+            r.error ? h("p", { class: "small" }, r.error) : null)));
+      } catch (e) { testOut.replaceChildren(); err.replaceChildren(h("div", { class: "alert down" }, e.message)); }
+    }));
+
+    const saveBtn = h("button", { class: "btn primary", type: "submit" }, originalName ? "Save changes" : "Create monitor");
+    const form = h("form", { class: "stack", novalidate: true },
+      h("div", { class: "page-head" },
+        h("div", {}, h("h1", {}, originalName ? "Edit " + originalName : "New monitor"),
+          h("p", { class: "sub" }, "HTTP check with Telegram alerts. Empty fields use the defaults from config.yaml."))),
+      h("section", { class: "card card-pad" }, h("fieldset", {}, h("legend", {}, "Request"),
+        h("div", { class: "form-grid" },
+          field("Name", f.name, "Shown in alerts and the dashboard."),
+          field("Method", f.method),
+          h("div", { class: "full" }, field("URL", f.url, "http or https.")),
+          h("div", { class: "full" }, h("div", { class: "field" }, h("span", { style: "font-weight:500;font-size:13px" }, "Headers"), headerRows,
+            h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), "Add header")))),
+          h("div", { class: "full" }, bodyField)))),
+      h("section", { class: "card card-pad" }, h("fieldset", {}, h("legend", {}, "Checks and alerts"),
+        h("div", { class: "form-grid" },
+          field("Check every", f.interval, "Like 30s, 2m. At least " + (lim.min_interval || "5s") + "."),
+          field("Timeout", f.timeout, "Up to " + (lim.max_timeout || "1m0s").replace("1m0s", "60s") + "."),
+          field("Expected status", f.expect, "Comma separated, e.g. 200, 204."),
+          field("Follow redirects", f.follow, "Automatic: follow unless a 3xx is expected."),
+          field("Slow above, ms", f.latency, "Degraded when the response is slower. Empty = off."),
+          field("Warn before cert expiry, days", f.ssl, "https only. 0 = off."),
+          field("DOWN after failed checks", f.fail),
+          field("UP after good checks", f.ok),
+          field("Remind while down", f.remind, "Repeat the alert, e.g. 6h. 0s = off.")))),
+      err, testOut,
+      h("div", { class: "form-actions" },
+        h("a", { class: "btn", href: originalName ? mLink(originalName) : "#/" }, "Cancel"), testBtn, saveBtn));
+
+    form.addEventListener("submit", busy(saveBtn, async () => {
+      err.replaceChildren();
+      let t;
+      try { t = collect(); } catch (e) { err.replaceChildren(h("div", { class: "alert down" }, e.message)); return; }
+      try {
+        const r = originalName
+          ? await api("PUT", "api/v1/targets/" + encodeURIComponent(originalName), t)
+          : await api("POST", "api/v1/targets", t);
+        toast(originalName ? "Changes saved" : "Monitor created");
+        go("/m/" + encodeURIComponent(r.name));
+      } catch (e) {
+        err.replaceChildren(h("div", { class: "alert down" }, e.message));
+        err.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      }
+    }));
+    return form;
+  }
+
+  // ---------- incidents ----------
+
+  function incidentsView() {
+    const view = { days: 30, target: "" };
+    const body = h("div", {}, h("div", { class: "empty" }, "Loading…"));
+    const sel = h("select", { "aria-label": "Monitor", style: "max-width:240px", onchange: () => { view.target = sel.value; load(); } }, h("option", { value: "" }, "All monitors"));
+    const seg = h("div", { class: "seg", role: "group", "aria-label": "Period" },
+      [7, 30, 90].map((d) => h("button", { type: "button", "aria-pressed": d === 30 ? "true" : "false",
+        onclick: (ev) => { view.days = d; seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", b === ev.currentTarget)); load(); } }, d + " days")));
+
+    api("GET", "api/v1/overview").then((o) => o.targets.forEach((t) => sel.append(h("option", { value: t.name }, t.name)))).catch(() => {});
+
+    async function load() {
+      try {
+        const q = "?days=" + view.days + (view.target ? "&target=" + encodeURIComponent(view.target) : "");
+        const list = await api("GET", "api/v1/incidents" + q);
+        if (!list.length) { body.replaceChildren(h("div", { class: "empty" }, h("h3", {}, "No incidents"), "Nothing went down in this period.")); return; }
+        body.replaceChildren(h("div", { class: "table-wrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Monitor"), h("th", {}, "Type"), h("th", {}, "Started"), h("th", {}, "Ended"), h("th", {}, "Duration"), h("th", {}, "Reason"))),
+          h("tbody", {}, list.map((i) => h("tr", {},
+            h("td", {}, h("a", { href: mLink(i.target) }, i.target)),
+            h("td", {}, h("span", { class: "badge " + i.kind }, i.kind === "down" ? "Down" : "Degraded")),
+            h("td", { class: "num" }, fmtDateTime.format(new Date(i.started_at))),
+            h("td", { class: "num" }, i.ended_at ? fmtDateTime.format(new Date(i.ended_at)) : h("span", { style: "color:var(--down)" }, "ongoing")),
+            h("td", { class: "num" }, dur(i.seconds)),
+            h("td", { class: "err" }, i.reason || "—")))))));
+      } catch (e) { body.replaceChildren(h("div", { class: "empty" }, e.message)); }
+    }
+    load();
+    return h("div", { class: "stack" },
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Incidents"), h("p", { class: "sub" }, "Every DOWN and degraded period, newest first."))),
+      h("section", { class: "card" }, h("div", { class: "toolbar" }, sel, seg), body));
+  }
+
+  // ---------- status page settings ----------
+
+  function statusPageView() {
+    const page = h("div", { class: "stack" }, h("div", { class: "empty" }, "Loading…"));
+    (async () => {
+      let cfg, overview;
+      try { [cfg, overview] = await Promise.all([api("GET", "api/v1/status-page"), api("GET", "api/v1/overview")]); }
+      catch (e) { page.replaceChildren(h("div", { class: "card empty" }, e.message)); return; }
+      const chosen = new Map(cfg.targets.map((t) => [t.name, t.label]));
+      const enabled = h("input", { type: "checkbox", checked: cfg.enabled });
+      const title = h("input", { value: cfg.title, maxlength: 100 });
+      const desc = h("textarea", { maxlength: 1000, style: "font-family:var(--font);font-size:14px" }, cfg.description || "");
+      const rows = overview.targets.map((t) => {
+        const on = h("input", { type: "checkbox", checked: chosen.has(t.name), "aria-label": "Show " + t.name });
+        const label = h("input", { value: chosen.get(t.name) || t.name, maxlength: 100, "aria-label": "Public name for " + t.name, disabled: !chosen.has(t.name) });
+        on.addEventListener("change", () => { label.disabled = !on.checked; });
+        return { t, on, label };
+      });
+      const err = h("div", { role: "alert" });
+      const save = h("button", { class: "btn primary", type: "submit" }, "Save");
+      const form = h("form", { class: "stack" },
+        h("div", { class: "page-head" },
+          h("div", {}, h("h1", {}, "Status page"), h("p", { class: "sub" }, "A public page with up/down state and uptime. URLs and error details are never shown.")),
+          h("a", { class: "btn", href: "status", target: "_blank", rel: "noopener" }, icon("external"), "Open page")),
+        h("section", { class: "card card-pad stack" },
+          h("label", { class: "check" }, enabled, "Publish the status page at ", h("code", {}, "/status")),
+          field("Title", title), field("Description", desc, "Optional text under the title.")),
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Shown monitors"), h("span", { class: "muted small" }, "Public name is what visitors see.")),
+          rows.length ? h("div", { class: "table-wrap" }, h("table", {},
+            h("thead", {}, h("tr", {}, h("th", { style: "width:40px" }, h("span", { class: "sr-only" }, "Show")), h("th", {}, "Monitor"), h("th", {}, "Public name"))),
+            h("tbody", {}, rows.map((r) => h("tr", {}, h("td", {}, r.on), h("td", {}, h("span", { class: "row" }, h("span", { class: "dot " + r.t.status }), r.t.name)), h("td", {}, r.label))))))
+            : h("div", { class: "empty" }, "No monitors yet.")),
+        err, h("div", { class: "form-actions" }, save));
+      form.addEventListener("submit", busy(save, async () => {
+        err.replaceChildren();
+        try {
+          await api("PUT", "api/v1/status-page", {
+            enabled: enabled.checked, title: title.value, description: desc.value,
+            targets: rows.filter((r) => r.on.checked).map((r) => ({ name: r.t.name, label: r.label.value })),
+          });
+          toast("Status page saved");
+        } catch (e) { err.replaceChildren(h("div", { class: "alert down" }, e.message)); }
+      }));
+      page.replaceChildren(form);
+    })();
+    return page;
+  }
+
+  // ---------- settings ----------
+
+  function settingsView() {
+    const usersBox = h("div", {}, h("div", { class: "empty" }, "Loading…"));
+    async function loadUsers() {
+      try {
+        const users = await api("GET", "api/v1/users");
+        usersBox.replaceChildren(h("div", { class: "table-wrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, h("th", {}, "Username"), h("th", {}, "Created"), h("th", {}, h("span", { class: "sr-only" }, "Actions")))),
+          h("tbody", {}, users.map((u) => {
+            const del = u.id === state.user.id ? h("span", { class: "muted small" }, "you") : h("button", { class: "btn sm danger", type: "button" }, "Delete");
+            if (u.id !== state.user.id) del.addEventListener("click", busy(del, async () => {
+              if (!(await confirmDialog("Delete " + u.username + "?", "They are signed out and can no longer sign in.", "Delete", true))) return;
+              await api("DELETE", "api/v1/users/" + u.id);
+              toast("User deleted"); loadUsers();
+            }));
+            return h("tr", {}, h("td", {}, u.username), h("td", { class: "num" }, fmtDateTime.format(new Date(u.created_at))), h("td", { style: "text-align:right" }, del));
+          })))));
+      } catch (e) { usersBox.replaceChildren(h("div", { class: "empty" }, e.message)); }
+    }
+    loadUsers();
+
+    // change password
+    const cur = h("input", { type: "password", autocomplete: "current-password", required: true });
+    const nw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 10 });
+    const pwErr = h("p", { class: "field error", role: "alert" });
+    const pwBtn = h("button", { class: "btn primary", type: "submit" }, "Change password");
+    const pwForm = h("form", { class: "stack" }, field("Current password", cur), field("New password", nw, "At least 10 characters. Other sessions are signed out."), pwErr, h("div", {}, pwBtn));
+    pwForm.addEventListener("submit", busy(pwBtn, async () => {
+      pwErr.textContent = "";
+      try { await api("POST", "api/v1/password", { current: cur.value, new: nw.value }); toast("Password changed"); pwForm.reset(); }
+      catch (e) { pwErr.textContent = e.message; }
+    }));
+
+    // add user
+    const nu = h("input", { autocomplete: "off", required: true, spellcheck: "false", autocapitalize: "none" });
+    const np = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 10 });
+    const nuErr = h("p", { class: "field error", role: "alert" });
+    const nuBtn = h("button", { class: "btn", type: "submit" }, icon("plus"), "Add user");
+    const nuForm = h("form", { class: "form-grid" }, field("Username", nu), field("Password", np), h("div", { class: "full" }, nuErr, nuBtn));
+    nuForm.addEventListener("submit", busy(nuBtn, async () => {
+      nuErr.textContent = "";
+      try { await api("POST", "api/v1/users", { username: nu.value, password: np.value }); toast("User added"); nuForm.reset(); loadUsers(); }
+      catch (e) { nuErr.textContent = e.message; }
+    }));
+
+    const i = state.info || {};
+    const d = i.defaults || {};
+    const kv = (k, v) => h("tr", {}, h("td", { class: "muted", style: "width:45%" }, k), h("td", {}, v));
+    const yes = (b) => (b ? "on" : "off");
+    const remind = d.remind_every === 0 || d.remind_every === "0s" ? "off" : prettyDur(d.remind_every) || "6h";
+
+    return h("div", { class: "stack" },
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, "Settings"), h("p", { class: "sub" }, "Signed in as " + state.user.username + "."))),
+      h("div", { class: "grid cols-2", style: "align-items:start" },
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Your password")), h("div", { class: "card-pad" }, pwForm)),
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "System")),
+          h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {},
+            kv("Version", i.version || state.version || "—"), kv("Host", i.host || "—"),
+            kv("Storage", (i.storage || "sqlite") + ", history kept " + (prettyDur(i.retention) || "—")),
+            kv("Own network check", yes(i.network_check)), kv("Heartbeat", yes(i.heartbeat)),
+            kv("/api/stats token", i.api_token ? "set" : "not set (open)"), kv("Trust proxy headers", yes(i.trust_proxy)),
+            kv("Default interval / timeout", (prettyDur(d.interval) || "—") + " / " + (prettyDur(d.timeout) || "—")),
+            kv("DOWN / UP after", (d.fail_threshold || "—") + " / " + (d.ok_threshold || "—") + " checks"),
+            kv("Cert warning", d.ssl_warn_days ? d.ssl_warn_days + " days" : "off"),
+            kv("Reminders while down", remind),
+            kv("Flap detection", d.flap_threshold ? d.flap_threshold + " changes in " + prettyDur(d.flap_window) : "off")))),
+          h("p", { class: "card-pad muted small" }, "These come from config.yaml."))),
+      h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Users"), h("span", { class: "muted small" }, "Every user has full access.")), usersBox,
+        h("div", { class: "card-pad", style: "border-top:1px solid var(--border)" }, nuForm)));
+  }
+
+  render();
+})();

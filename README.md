@@ -5,9 +5,13 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/go-1.26-blue)
 
-HTTP uptime checks → Telegram alerts. Single Go binary, YAML config, no UI. Sit it behind Caddy/nginx/Traefik.
+HTTP uptime checks → Telegram alerts. Single Go binary, YAML config, and a small built-in web UI. Sit it behind Caddy/nginx/Traefik.
 
-Anti-flap thresholds, `up`/`down`/`degraded`, SQLite or Postgres history, optional healthchecks.io heartbeat so you notice if pingbot itself dies.
+- Anti-flap thresholds, `up` / `down` / `degraded` (slow or certificate expiring)
+- Reminders while a target stays down, flap detection, alerts queued and retried when Telegram is unreachable
+- Own-network check: if pingbot's host is offline, targets are not marked DOWN
+- Web UI: monitors with 24h uptime bars, latency charts, incidents, add/edit/pause from the browser, optional public status page
+- SQLite or Postgres, optional healthchecks.io heartbeat so you notice if pingbot itself dies
 
 ## Run
 
@@ -36,6 +40,23 @@ No reverse proxy on the box? Use the Caddy overlay (TLS via Let's Encrypt):
 DOMAIN=status.example.com docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
 ```
 
+## Web UI
+
+Open pingbot's address in a browser. The first visit asks for a **setup token**: pingbot prints it once at start while no account exists.
+
+```bash
+docker logs pingbot 2>&1 | grep setup_token
+```
+
+Create the admin with it; more users can be added under Settings. Then:
+
+- **Monitors**: status, 24h uptime bars, response time, last check. Targets from `config.yaml` are marked `yaml` and are read-only (pause works); targets created in the UI are stored in the database and can be edited or deleted.
+- **Monitor page**: uptime 24h / 7d / 30d, latency chart (1h–30d), incidents, recent checks, "Check now".
+- **Incidents**, **Mute alerts** (up to 7 days), **Status page**, **Settings** (password, users, effective config).
+- **Status page** (off by default): `/status` shows the monitors you pick, under public names you choose. URLs and error texts are never shown.
+
+The UI has no external dependencies (no CDN, no build step) and uses relative URLs, so it works at the root of a domain or under a path prefix stripped by the proxy — see [deploy/nginx](deploy/nginx/nginx.conf) and [deploy/caddy](deploy/caddy/Caddyfile). Behind a proxy set `server.trust_proxy: true`. Turn the UI off with `server.ui: false`.
+
 ## Config
 
 See [config.example.yaml](config.example.yaml). `${VAR}` expands from the environment.
@@ -47,8 +68,11 @@ See [config.example.yaml](config.example.yaml). `${VAR}` expands from the enviro
 | `follow_redirects` | `true` | unset + 3xx in `expect_status` → `false` |
 | `interval` / `timeout` | `30s` / `5s` | |
 | `max_latency_ms` | off | slower → `degraded` |
-| `ssl_warn_days` | off | HTTPS only; cert within N days → `degraded`, expired → `down` |
+| `ssl_warn_days` | `14` for https | cert within N days → `degraded`, expired → `down`; `0` = off |
 | `fail_threshold` / `ok_threshold` | `3` / `2` | anti-flap |
+| `remind_every` | `6h` | repeat the DOWN alert while it lasts; `0s` = off |
+
+Under `defaults:` you can also set `ssl_warn_days`, `remind_every`, `flap_threshold` (`6`) and `flap_window` (`1h`). Unknown keys are reported as warnings at start. Targets created in the UI must use an interval of at least 5s and a timeout of at most 60s.
 
 ### Telegram setup
 
@@ -100,6 +124,7 @@ storage:
   driver: sqlite          # or postgres
   path: data/pingbot.db   # sqlite
   # dsn: ${DATABASE_URL}  # postgres
+  retention: 720h         # per-check history for charts, default 30 days
 ```
 
 ## Stats
@@ -112,7 +137,14 @@ curl -s -H "Authorization: Bearer $PINGBOT_API_TOKEN" http://localhost:8080/api/
 
 ## Security
 
-Config is trusted (the checker will hit any URL you give it, including internal ones). Protect `/api/*` with `PINGBOT_API_TOKEN` or proxy ACL. Details: [SECURITY.md](SECURITY.md).
+Config is trusted (the checker will hit any URL you give it, including internal ones). Every UI user can do the same, so only give accounts to people you would give the config file.
+
+- Passwords are stored as PBKDF2-SHA256 hashes; sessions are random tokens kept hashed in the database, in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over https).
+- Login is rate limited per address and per username; state-changing requests need a custom header (CSRF protection); a strict Content-Security-Policy and `X-Frame-Options: DENY` are sent.
+- Secrets in URLs, headers and the bot token are masked in logs, alerts and the UI. Targets from `config.yaml` never show their headers or body in the UI.
+- `/api/stats` is open unless `PINGBOT_API_TOKEN` is set (a signed-in UI session also works).
+
+Details: [SECURITY.md](SECURITY.md).
 
 ## Publishing checklist (maintainer)
 
