@@ -76,6 +76,14 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 	ctx, cancel := context.WithTimeout(ctx, t.Timeout.Std())
 	defer cancel()
 
+	switch t.Type {
+	case config.TypeTCP:
+		return c.checkTCP(ctx, t)
+	case config.TypePush:
+		// Push targets are judged by the monitor from incoming pushes.
+		return Result{Status: Fail, Err: "push targets are not polled"}
+	}
+
 	var body io.Reader
 	if t.Body != "" {
 		body = strings.NewReader(t.Body)
@@ -97,6 +105,13 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 		return Result{Status: Fail, Latency: latency, Err: redact.Error(err)}
 	}
 	defer resp.Body.Close()
+	var content []byte
+	if needsBody(t) {
+		content, err = io.ReadAll(io.LimitReader(resp.Body, maxContentBody))
+		if err != nil {
+			return Result{Status: Fail, Latency: latency, StatusCode: resp.StatusCode, Err: "read body: " + redact.Error(err)}
+		}
+	}
 	// Drain so the connection can be reused.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 
@@ -107,6 +122,10 @@ func (c *Checker) Check(ctx context.Context, t config.Target) Result {
 			StatusCode: resp.StatusCode,
 			Err:        fmt.Sprintf("unexpected status %d", resp.StatusCode),
 		}
+	}
+
+	if msg := checkContent(t, content); msg != "" {
+		return Result{Status: Fail, Latency: latency, StatusCode: resp.StatusCode, Err: msg}
 	}
 
 	if certErr := c.checkSSL(t, resp); certErr != nil {

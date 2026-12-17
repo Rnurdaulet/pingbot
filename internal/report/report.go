@@ -210,8 +210,8 @@ func FormatInfo(cfg *config.Config) string {
 
 	fmt.Fprintf(&b, "\n\ntargets (%d):", len(cfg.Targets))
 	for _, t := range cfg.Targets {
-		fmt.Fprintf(&b, "\n• %s\n  %s %s", t.Name, t.Method, RedactURL(t.URL))
-		if len(t.ExpectStatus) > 0 {
+		fmt.Fprintf(&b, "\n• %s\n  %s", t.Name, Describe(t))
+		if t.Type == config.TypeHTTP && len(t.ExpectStatus) > 0 {
 			fmt.Fprintf(&b, "\n  expect=%v", t.ExpectStatus)
 		}
 		fmt.Fprintf(&b, "\n  interval=%s · timeout=%s · fail=%d · ok=%d",
@@ -243,6 +243,18 @@ func FormatInfo(cfg *config.Config) string {
 
 // RedactURL masks credentials, query and token-like path segments.
 func RedactURL(raw string) string { return redact.URL(raw) }
+
+// Describe says what a target checks, without secrets: "GET https://…",
+// "TCP db:5432" or "push".
+func Describe(t config.Target) string {
+	switch t.Type {
+	case config.TypeTCP:
+		return "TCP " + t.URL
+	case config.TypePush:
+		return "push (every " + t.Interval.Std().String() + ")"
+	}
+	return t.Method + " " + RedactURL(t.URL)
+}
 
 func RedactHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {

@@ -556,3 +556,30 @@ func TestOverrideAPI(t *testing.T) {
 		t.Fatalf("after reset: %+v", d)
 	}
 }
+
+func TestPushEndpoint(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	if r := e.do("POST", "/api/v1/targets", map[string]any{"name": "cron", "type": "push", "interval": "1m"}); r.code != 201 && r.code != 200 {
+		t.Fatalf("create push target: %d %s", r.code, r.body)
+	}
+	var d struct {
+		Spec struct {
+			PushToken string `json:"push_token"`
+		} `json:"spec"`
+	}
+	e.do("GET", "/api/v1/targets/cron", nil).json(t, &d)
+	if d.Spec.PushToken == "" {
+		t.Fatal("no push token in the spec")
+	}
+	noSession := func(r *http.Request) { r.Header.Del("Cookie") }
+	if r := e.do("GET", "/api/push/"+d.Spec.PushToken, nil, noSession); r.code != 200 {
+		t.Fatalf("push: %d %s", r.code, r.body)
+	}
+	if r := e.do("GET", "/api/push/"+d.Spec.PushToken+"?status=down&msg=disk+full", nil, noSession); r.code != 200 {
+		t.Fatalf("push down: %d", r.code)
+	}
+	if r := e.do("GET", "/api/push/not-a-real-token-123456", nil, noSession); r.code != 404 {
+		t.Fatalf("unknown token: %d", r.code)
+	}
+}

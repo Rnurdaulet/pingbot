@@ -341,6 +341,39 @@
 
   // Worst first: what needs attention is at the top.
   const STATUS_ORDER = { down: 0, degraded: 1, pending: 2, up: 3, paused: 4 };
+  // What a monitor checks, in one line.
+  function describe(m) {
+    if (m.type === "tcp") return "TCP " + m.url;
+    if (m.type === "push") return t("Push, expected every {i}", { i: prettyDur(m.interval) });
+    return m.method + " " + m.url;
+  }
+
+  // Where a push monitor's job sends its heartbeat.
+  function pushCard(d) {
+    const tok = d.spec && d.spec.push_token;
+    const base = new URL("api/push/", location.href).href;
+    if (!tok) {
+      return h("section", { class: "card card-pad stack" }, h("h2", {}, t("Push URL")),
+        h("p", { class: "muted" }, t("The token is in config.yaml (push_token). The URL is:")),
+        h("code", { class: "push-url" }, base + "<push_token>"));
+    }
+    const url = base + tok;
+    const copy = h("button", { class: "btn sm", type: "button" }, t("Copy"));
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(url); toast(t("Copied")); } catch (e) { toast(t("Copy failed: select the URL by hand"), "error"); }
+    });
+    return h("section", { class: "card card-pad stack" },
+      h("div", { class: "row wrap", style: "justify-content:space-between" }, h("h2", {}, t("Push URL")), copy),
+      h("p", { class: "muted small" }, t("Call it from your job every {i}. Keep it secret: anyone with the URL can report for this monitor.", { i: prettyDur(d.summary.interval) })),
+      h("code", { class: "push-url" }, url),
+      h("p", { class: "muted small" }, t("Examples:")),
+      h("pre", { class: "push-url" }, "curl -fsS " + url + "\n" +
+        "# " + t("report a failure with a reason:") + "\n" +
+        "curl -fsS '" + url + "?status=down&msg=backup+failed'\n" +
+        "# cron: " + t("only after the job succeeds") + "\n" +
+        "0 3 * * * /usr/local/bin/backup.sh && curl -fsS " + url));
+  }
+
   function sourceChip(m) {
     if (m.source !== "config") return null;
     return m.overridden
@@ -466,7 +499,7 @@
                 m.flapping ? h("span", { class: "badge degraded", title: t("State changes often; alerts are held until it is stable.") }, t("flapping")) : null),
               bad && (m.reason || m.last_error)
                 ? h("div", { class: "why truncate" }, m.reason || m.last_error)
-                : h("div", { class: "url truncate" }, m.method + " " + m.url)),
+                : h("div", { class: "url truncate" }, describe(m))),
             h("div", { class: "bars-cell" }, bars(m.bars, { label: t("Last 24 hours") })),
             h("div", { class: "right" }, h("div", {}, pct(m.uptime["24h"]))),
             h("div", { class: "right lat" }, h("div", {}, m.status === "down" || m.paused || m.last_error ? "—" : ms(m.latency_ms)), h("div", { class: "muted small" }, ago(m.last_check)))));
@@ -585,15 +618,16 @@
         h("div", { class: "page-head" },
           h("div", { style: "min-width:0" },
             h("div", { class: "detail-title" }, h("h1", { class: "truncate" }, m.name), badge(m), sourceChip(m)),
-            h("p", { class: "sub mono truncate" }, m.method + " " + m.url),
-            h("p", { class: "sub small" }, [t("Checked every {i}", { i: prettyDur(m.interval) }), m.last_check ? t("last check {t}", { t: ago(m.last_check) }) : null,
+            h("p", { class: "sub mono truncate" }, describe(m)),
+            h("p", { class: "sub small" }, [m.type === "push" ? null : t("Checked every {i}", { i: prettyDur(m.interval) }), m.last_check ? t("last check {t}", { t: ago(m.last_check) }) : null,
               m.max_latency_ms ? t("slow above {ms}", { ms: ms(m.max_latency_ms) }) : null].filter(Boolean).join(" · "))),
           actions),
         ...notices,
+        m.type === "push" ? pushCard(d) : "", // native replaceChildren would print null
         h("div", { class: "grid cols-4" },
           stat(t("Uptime 24h"), pct(m.uptime["24h"])), stat(t("Uptime 7 days"), pct(m.uptime["7d"])),
-          stat(t("Uptime 30 days"), pct(m.uptime["30d"])), stat(t("Avg response 24h"), ms(m.avg_latency_24h), m.status_code ? t("last status {c}", { c: m.status_code }) : null)),
-        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, t("Response time")), seg), h("div", { class: "card-pad" }, chartBox)),
+          stat(t("Uptime 30 days"), pct(m.uptime["30d"])), m.type === "push" ? stat(t("Last push"), m.last_check ? ago(m.last_check) : "—") : stat(t("Avg response 24h"), ms(m.avg_latency_24h), m.status_code ? t("last status {c}", { c: m.status_code }) : null)),
+        m.type === "push" ? "" : h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, t("Response time")), seg), h("div", { class: "card-pad" }, chartBox)),
         h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, t("Last 24 hours")), h("span", { class: "muted small" }, t("One bar = 30 minutes"))),
           h("div", { class: "card-pad" }, bars(m.bars, { tall: true, label: t("Last 24 hours, 30 minute slots") }), h("div", { class: "bars-legend" }, h("span", {}, t("24h ago")), h("span", {}, t("now"))))),
         h("div", { class: "grid cols-2" }, incidentsCard(d.incidents), checksCard(d.checks)));
@@ -766,7 +800,15 @@
       ssl: h("input", { value: spec.ssl_warn_days === null || spec.ssl_warn_days === undefined ? "" : spec.ssl_warn_days, type: "number", min: 0, inputmode: "numeric", placeholder: def.ssl_warn_days === 0 ? t("off") : String(def.ssl_warn_days ?? 14) }),
       remind: h("input", { value: durStr(spec.remind_every), placeholder: def.remind_every ? durStr(def.remind_every) : "6h", autocomplete: "off", spellcheck: "false" }),
       body: h("textarea", { spellcheck: "false", placeholder: '{"ping": true}' }, spec.body || ""),
+      keyword: h("input", { value: spec.keyword || "", maxlength: 1000, autocomplete: "off", spellcheck: "false", placeholder: t("e.g. All systems operational") }),
+      keywordAbsent: h("input", { type: "checkbox", checked: !!spec.keyword_absent }),
+      jsonPath: h("input", { value: spec.json_path || "", maxlength: 200, autocomplete: "off", spellcheck: "false", placeholder: "status" }),
+      jsonValue: h("input", { value: spec.json_value || "", maxlength: 1000, autocomplete: "off", spellcheck: "false", placeholder: "ok" }),
     };
+    // Monitor kinds as the form shows them; keyword and json are http checks.
+    const KINDS = [["http", "HTTP(S)"], ["keyword", "HTTP(S) + keyword"], ["json", "HTTP(S) + JSON value"], ["tcp", "TCP port"], ["push", "Push"]];
+    const startKind = spec.type === "tcp" ? "tcp" : spec.type === "push" ? "push" : spec.json_path ? "json" : spec.keyword ? "keyword" : "http";
+    f.kind = h("select", {}, KINDS.map(([v, label]) => h("option", { value: v, selected: v === startKind }, t(label))));
     // When editing, the loaded values follow redirects explicitly; keep them.
     const headerRows = h("div", { class: "stack", style: "gap:8px" });
     const addHeader = (k, v) => {
@@ -778,9 +820,50 @@
     Object.entries(spec.headers || {}).forEach(([k, v]) => addHeader(k, v));
 
     const bodyField = field(t("Request body"), f.body, t("Sent as is. Set Content-Type in headers."));
-    const syncBody = () => { bodyField.hidden = ["GET", "HEAD", "OPTIONS"].includes(f.method.value) && !f.body.value; };
-    f.method.addEventListener("change", syncBody);
-    syncBody();
+    const kindHint = h("p", { class: "muted small" });
+    const methodField = field(t("Method"), f.method);
+    const urlField = field("URL", f.url, t("http or https. Test it before saving."));
+    const urlHint = urlField.querySelector(".hint");
+    const headersField = h("div", { class: "field" }, h("span", { class: "field-label" }, t("Headers")), headerRows,
+      h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), t("Add header"))));
+    const keywordBox = h("div", { class: "stack" },
+      field(t("Keyword"), f.keyword, t("Case-sensitive. The first 1 MB of the response is searched.")),
+      h("label", { class: "check" }, f.keywordAbsent, t("Alert when the keyword is found (it must be absent)")));
+    const jsonBox = h("div", { class: "form-grid" },
+      field(t("JSON path"), f.jsonPath, t("Dots between keys, numbers for array items: data.items.0.state")),
+      field(t("Expected value"), f.jsonValue, t("Compared as text: ok, true, 200. Empty = the path only has to exist.")));
+    const pushNote = h("div", { class: "alert info" }, t("pingbot gives this monitor a secret URL. Your job calls it every interval; when calls stop, you get an alert. The URL is shown after saving."));
+    const kindOf = () => f.kind.value;
+    const isHTTP = () => ["http", "keyword", "json"].includes(kindOf());
+    const sync = () => {
+      const k = kindOf();
+      methodField.hidden = headersField.hidden = !isHTTP();
+      bodyField.hidden = !isHTTP() || (["GET", "HEAD", "OPTIONS"].includes(f.method.value) && !f.body.value);
+      urlField.hidden = k === "push";
+      pushNote.hidden = k !== "push";
+      keywordBox.hidden = k !== "keyword";
+      jsonBox.hidden = k !== "json";
+      httpAdvanced.hidden = !isHTTP();
+      sslField.hidden = !isHTTP();
+      latencyField.hidden = k === "push";
+      testBtn.hidden = k === "push";
+      f.url.type = k === "tcp" ? "text" : "url";
+      f.url.placeholder = k === "tcp" ? "db.example.com:5432" : "https://example.com/health";
+      if (k === "tcp" && /^https?:\/\/$/.test(f.url.value)) f.url.value = "";
+      if (k !== "tcp" && !f.url.value) f.url.value = "https://";
+      urlField.firstChild.textContent = k === "tcp" ? t("Address") : "URL";
+      urlHint.textContent = k === "tcp" ? t("Host and port, like db.example.com:5432.") : t("http or https. Test it before saving.");
+      intervalLabel.firstChild.textContent = k === "push" ? t("Expect a push every") : t("Check every");
+      kindHint.textContent = t({
+        http: "Requests the URL and checks the status code.",
+        keyword: "Requests the URL and looks for a text in the response.",
+        json: "Requests the URL and compares a value in the JSON response.",
+        tcp: "Opens a TCP connection: databases, mail, SSH, any port.",
+        push: "Your job or cron calls pingbot; silence means trouble.",
+      }[k]);
+    };
+    f.method.addEventListener("change", sync);
+    f.kind.addEventListener("change", sync);
 
     const err = h("div", { role: "alert" });
     const testOut = h("div", { role: "status" });
@@ -794,8 +877,13 @@
       const codes = f.expect.value.split(/[\s,]+/).filter(Boolean).map(Number);
       if (codes.some((c) => !Number.isInteger(c))) throw new Error(t("Expected status: numbers separated by commas."));
       const num = (el) => (el.value === "" ? 0 : Number(el.value));
+      const k = kindOf();
       const out = {
         name: f.name.value.trim(), url: f.url.value.trim(), method: f.method.value, expect_status: codes,
+        type: k === "tcp" || k === "push" ? k : "http",
+        keyword: k === "keyword" ? f.keyword.value : "", keyword_absent: k === "keyword" && f.keywordAbsent.checked,
+        json_path: k === "json" ? f.jsonPath.value.trim() : "", json_value: k === "json" ? f.jsonValue.value : "",
+        push_token: k === "push" ? spec.push_token || "" : "",
         interval: f.interval.value.trim(), timeout: f.timeout.value.trim(),
         max_latency_ms: num(f.latency), fail_threshold: num(f.fail), ok_threshold: num(f.ok),
         follow_redirects: f.follow.value === "" ? null : f.follow.value === "true",
@@ -803,6 +891,10 @@
         headers, body: f.body.value,
       };
       if (f.remind.value.trim()) out.remind_every = f.remind.value.trim();
+      if (!isHTTP()) {
+        Object.assign(out, { headers: {}, body: "", method: "GET", expect_status: [], follow_redirects: null, ssl_warn_days: null });
+        if (k === "push") out.url = "";
+      }
       return out;
     }
 
@@ -820,6 +912,13 @@
     }));
 
     const saveBtn = h("button", { class: "btn primary", type: "submit" }, originalName ? t("Save changes") : t("Create monitor"));
+    const httpAdvanced = h("fieldset", {}, h("legend", {}, t("Request")),
+      h("div", { class: "form-grid" },
+        field(t("Expected status"), f.expect, t("Comma separated, e.g. 200, 204.")),
+        field(t("Follow redirects"), f.follow, t("Automatic: follow unless a 3xx is expected."))));
+    const intervalLabel = field(t("Check every"), f.interval, t("Like 30s, 2m. At least {min}.", { min: lim.min_interval || "5s" }));
+    const latencyField = field(t("Slow above, ms"), f.latency, t("Marked slow when the response takes longer. Empty = off."));
+    const sslField = field(t("Warn before cert expiry, days"), f.ssl, t("https only. 0 = off."));
     // Only name and URL are needed; the rest has defaults and stays folded
     // unless this monitor already changes something there.
     const custom = spec.interval || spec.timeout || spec.max_latency_ms || spec.fail_threshold || spec.ok_threshold || spec.remind_every ||
@@ -829,16 +928,13 @@
       h("summary", {}, icon("chevron"), h("div", {}, h("span", { class: "summary-title" }, t("Advanced settings")),
         h("span", { class: "muted small" }, t("Expected status, redirects, check interval, alert thresholds. Empty fields use the defaults.")))),
       h("div", { class: "card-pad stack" },
-        h("fieldset", {}, h("legend", {}, t("Request")),
-          h("div", { class: "form-grid" },
-            field(t("Expected status"), f.expect, t("Comma separated, e.g. 200, 204.")),
-            field(t("Follow redirects"), f.follow, t("Automatic: follow unless a 3xx is expected.")))),
+        httpAdvanced,
         h("fieldset", {}, h("legend", {}, t("Checks")),
           h("div", { class: "form-grid" },
-            field(t("Check every"), f.interval, t("Like 30s, 2m. At least {min}.", { min: lim.min_interval || "5s" })),
+            intervalLabel,
             field(t("Timeout"), f.timeout, t("Up to {max}.", { max: (lim.max_timeout || "1m0s").replace("1m0s", "60s") })),
-            field(t("Slow above, ms"), f.latency, t("Marked slow when the response takes longer. Empty = off.")),
-            field(t("Warn before cert expiry, days"), f.ssl, t("https only. 0 = off.")))),
+            latencyField,
+            sslField)),
         h("fieldset", {}, h("legend", {}, t("Alerts")),
           h("div", { class: "form-grid" },
             field(t("Alert after failed checks"), f.fail, t("In a row. Filters out one-off blips.")),
@@ -849,11 +945,9 @@
         h("div", {}, h("h1", {}, originalName ? t("Edit {name}", { name: originalName }) : t("New monitor")),
           h("p", { class: "sub" }, t("pingbot requests the URL on a schedule and sends a Telegram alert when it stops answering.")))),
       h("section", { class: "card card-pad stack" },
-        field(t("Name"), f.name, t("Shown in alerts and on the dashboard.")),
-        h("div", { class: "req-line" }, field(t("Method"), f.method), field("URL", f.url, t("http or https. Test it before saving."))),
-        h("div", { class: "field" }, h("span", { class: "field-label" }, t("Headers")), headerRows,
-          h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), t("Add header")))),
-        bodyField),
+        h("div", { class: "form-grid" }, h("div", {}, field(t("Monitor type"), f.kind), kindHint), field(t("Name"), f.name, t("Shown in alerts and on the dashboard."))),
+        h("div", { class: "req-line" }, methodField, urlField),
+        pushNote, keywordBox, jsonBox, headersField, bodyField),
       advanced,
       err, testOut,
       h("div", { class: "form-actions" },
@@ -874,6 +968,7 @@
         err.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       }
     }));
+    sync();
     return form;
   }
 

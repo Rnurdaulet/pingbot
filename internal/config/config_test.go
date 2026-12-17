@@ -254,3 +254,40 @@ func TestValidateTargetErrors(t *testing.T) {
 		t.Errorf("case-insensitive duplicate: %v", err)
 	}
 }
+
+func TestValidateTargetTypes(t *testing.T) {
+	base := func(mod func(*Target)) Target {
+		tg := Target{Name: "x", Interval: Duration(time.Minute), Timeout: Duration(time.Second), FailThreshold: 1, OkThreshold: 1}
+		mod(&tg)
+		Defaults{}.Apply(&tg)
+		return tg
+	}
+	ok := []Target{
+		base(func(t *Target) { t.URL = "https://a.example"; t.Keyword = "ok" }),
+		base(func(t *Target) { t.URL = "https://a.example"; t.JSONPath = "status"; t.JSONValue = "ok" }),
+		base(func(t *Target) { t.Type = "TCP"; t.URL = "db.internal:5432" }),
+		base(func(t *Target) { t.Type = "tcp"; t.URL = "[::1]:22" }),
+		base(func(t *Target) { t.Type = "push"; t.PushToken = "abcdefghijklmnop" }),
+	}
+	for i, tg := range ok {
+		if err := ValidateTarget(tg); err != nil {
+			t.Errorf("ok[%d]: %v", i, err)
+		}
+	}
+	bad := map[string]Target{
+		"json_value without path": base(func(t *Target) { t.URL = "https://a.example"; t.JSONValue = "ok" }),
+		"keyword_absent alone":    base(func(t *Target) { t.URL = "https://a.example"; t.KeywordAbsent = true }),
+		"tcp without port":        base(func(t *Target) { t.Type = "tcp"; t.URL = "db.internal" }),
+		"tcp bad port":            base(func(t *Target) { t.Type = "tcp"; t.URL = "db:99999" }),
+		"tcp with keyword":        base(func(t *Target) { t.Type = "tcp"; t.URL = "db:5432"; t.Keyword = "x" }),
+		"push short token":        base(func(t *Target) { t.Type = "push"; t.PushToken = "short" }),
+		"push with url":           base(func(t *Target) { t.Type = "push"; t.PushToken = "abcdefghijklmnop"; t.URL = "https://a" }),
+		"http with push token":    base(func(t *Target) { t.URL = "https://a.example"; t.PushToken = "abcdefghijklmnop" }),
+		"unknown type":            base(func(t *Target) { t.Type = "ping"; t.URL = "a" }),
+	}
+	for name, tg := range bad {
+		if err := ValidateTarget(tg); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

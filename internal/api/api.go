@@ -61,6 +61,9 @@ func NewServer(opts Options, db *store.Store, mon *monitor.Monitor, mgr *state.M
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/stats", s.requireToken(s.handleStats))
+	// Push monitors work with the UI off too: jobs call these.
+	mux.HandleFunc("GET /api/push/{token}", s.handlePush)
+	mux.HandleFunc("POST /api/push/{token}", s.handlePush)
 
 	if opts.UI {
 		s.cookieName = "pingbot_" + s.instanceID()[:8]
