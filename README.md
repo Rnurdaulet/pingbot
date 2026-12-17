@@ -50,9 +50,12 @@ docker logs pingbot 2>&1 | grep setup_token
 
 Create the admin with it; more users can be added under Settings. Then:
 
-- **Monitors**: status, 24h uptime bars, response time, last check. Targets from `config.yaml` are marked `yaml` and are read-only (pause works); targets created in the UI are stored in the database and can be edited or deleted.
+- **Monitors**: one line on top says whether everything is up and whether alerts reach Telegram; down monitors come first with the reason. Targets created in the UI are stored in the database and can be edited or deleted.
+- **Monitors from `config.yaml`** are marked `config`. URL, method, headers and name stay in the file. Check and alert settings (interval, timeout, slow limit, cert warning, thresholds, reminders) can be changed in the UI: the change is stored in the database, wins over the file, and "Reset to config.yaml" removes it. The file itself is never rewritten.
 - **Monitor page**: uptime 24h / 7d / 30d, latency chart (1h–30d), incidents, recent checks, "Check now".
 - **Incidents**, **Mute alerts** (up to 7 days), **Status page**, **Settings** (password, users, effective config).
+- **Telegram alerts** (Settings): the chat to alert, which alerts to send (down, recovered, slow, certificate, reminders, flapping) and a test message. Stored in the database and wins over `telegram.chat_id`; the bot token stays in the config.
+- **Languages**: English, Russian, Kazakh. Picked from the browser, switchable in the top bar.
 - **Status page** (off by default): `/status` shows the monitors you pick, under public names you choose. URLs and error texts are never shown.
 
 The UI has no external dependencies (no CDN, no build step) and uses relative URLs, so it works at the root of a domain or under a path prefix stripped by the proxy — see [deploy/nginx](deploy/nginx/nginx.conf) and [deploy/caddy](deploy/caddy/Caddyfile). Behind a proxy set `server.trust_proxy: true`. Turn the UI off with `server.ui: false`.

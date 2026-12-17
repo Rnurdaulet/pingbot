@@ -32,6 +32,9 @@ type Options struct {
 	TrustProxy bool
 	Version    string
 	Config     *config.Config
+	// Telegram is the alert channel: health for the UI, chat changes and
+	// test messages. Nil in tests.
+	Telegram Telegram
 }
 
 type Server struct {

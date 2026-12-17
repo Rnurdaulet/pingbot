@@ -16,6 +16,7 @@ import (
 	"github.com/Rnurdaulet/pingbot/internal/report"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 	"github.com/Rnurdaulet/pingbot/internal/store"
+	"github.com/Rnurdaulet/pingbot/internal/telegram"
 )
 
 const maxMute = 7 * 24 * time.Hour
@@ -45,6 +46,11 @@ func (s *Server) routesV1(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/incidents", u(s.handleIncidents))
 	mux.HandleFunc("POST /api/v1/mute", u(s.handleMute))
 	mux.HandleFunc("DELETE /api/v1/mute", u(s.handleUnmute))
+	mux.HandleFunc("PUT /api/v1/targets/{name}/override", u(s.handlePutOverride))
+	mux.HandleFunc("DELETE /api/v1/targets/{name}/override", u(s.handleDeleteOverride))
+	mux.HandleFunc("GET /api/v1/notifications", u(s.handleGetNotifications))
+	mux.HandleFunc("PUT /api/v1/notifications", u(s.handlePutNotifications))
+	mux.HandleFunc("POST /api/v1/notifications/test", u(s.handleTestNotification))
 	mux.HandleFunc("GET /api/v1/status-page", u(s.handleGetStatusPage))
 	mux.HandleFunc("PUT /api/v1/status-page", u(s.handlePutStatusPage))
 
@@ -339,6 +345,7 @@ type targetSummary struct {
 	URL        string              `json:"url"`
 	Method     string              `json:"method"`
 	Source     string              `json:"source"`
+	Overridden bool                `json:"overridden,omitempty"` // config target changed in the UI
 	Paused     bool                `json:"paused"`
 	Interval   string              `json:"interval"`
 	Status     string              `json:"status"`
@@ -431,6 +438,7 @@ func (s *Server) summarize(e monitor.Entry, st *state.TargetState, now time.Time
 		URL:        report.RedactURL(t.URL),
 		Method:     t.Method,
 		Source:     e.Source,
+		Overridden: e.Override != nil,
 		Paused:     e.Paused,
 		Interval:   t.Interval.Std().String(),
 		Status:     displayStatus(e, st),
@@ -488,6 +496,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ store.
 	}
 	if until, ok := s.mgr.MuteInfo(); ok {
 		resp["muted_until"] = until.UTC()
+	}
+	if s.opts.Telegram != nil {
+		resp["telegram"] = s.opts.Telegram.Health()
+	} else {
+		resp["telegram"] = telegram.Health{Status: "unknown"}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -567,12 +580,17 @@ func (s *Server) handleTarget(w http.ResponseWriter, r *http.Request, _ store.Us
 		internalError(w, "target incidents", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"summary":   sum,
 		"spec":      editableSpec(e),
 		"checks":    checks,
 		"incidents": viewIncidents(incidents, now, e.Target.Name),
-	})
+	}
+	if base, ok := s.mon.Base(e.Target.Name); ok {
+		resp["base"] = baseSettings(base)
+		resp["override"] = e.Override
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 var historyRanges = map[string]struct{ span, step time.Duration }{
