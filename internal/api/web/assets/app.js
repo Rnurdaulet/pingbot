@@ -342,7 +342,10 @@
   // Worst first: what needs attention is at the top.
   const STATUS_ORDER = { down: 0, degraded: 1, pending: 2, up: 3, paused: 4 };
   function sourceChip(m) {
-    return m.source === "config" ? h("span", { class: "badge", title: t("Defined in config.yaml. Edit it there.") }, t("config")) : null;
+    if (m.source !== "config") return null;
+    return m.overridden
+      ? h("span", { class: "badge changed", title: t("From config.yaml, with check settings changed here.") }, t("config, changed"))
+      : h("span", { class: "badge", title: t("Defined in config.yaml. Check settings can be changed here.") }, t("config"));
   }
 
   // One line on whether alerts reach Telegram.
@@ -548,6 +551,7 @@
         load();
       }));
       actions.append(checkBtn, pauseBtn);
+      if (!ui) actions.append(h("a", { class: "btn", href: mLink(m.name, "/edit") }, icon("edit"), t("Edit")));
       if (ui) {
         actions.append(h("a", { class: "btn", href: mLink(m.name, "/edit") }, icon("edit"), t("Edit")));
         const del = h("button", { class: "btn danger", type: "button" }, icon("trash"), t("Delete"));
@@ -567,7 +571,9 @@
             m.reason ? h("p", {}, m.reason) : null, m.last_error && m.last_error !== m.reason ? h("p", { class: "small" }, m.last_error) : null)));
       }
       if (m.flapping) notices.push(h("div", { class: "alert degraded" }, t("Flapping: the state changes often, so alerts for this monitor are paused until it is stable.")));
-      if (!ui) notices.push(h("div", { class: "alert info" }, t("This monitor comes from config.yaml, so it is edited there (restart pingbot after). Here you can check it now or pause it.")));
+      if (!ui) notices.push(h("div", { class: "alert info" }, t(m.overridden
+        ? "This monitor comes from config.yaml. Its check settings were changed here and are stored in the database; URL and name stay in the file."
+        : "This monitor comes from config.yaml. URL and name are edited in the file; check and alert settings can be changed here with Edit.")));
 
       const stat = (label, value, sub) => h("div", { class: "card card-pad stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "muted small" }, sub) : null);
       const seg = h("div", { class: "seg", role: "group", "aria-label": t("Time range") },
@@ -729,7 +735,7 @@
       if (editing) {
         try {
           const d = await api("GET", "api/v1/targets/" + encodeURIComponent(name));
-          if (d.summary.source !== "ui") { go("/m/" + encodeURIComponent(name)); return; }
+          if (d.summary.source !== "ui") { page.replaceChildren(overrideForm(d)); focusFirst(); return; }
           spec = d.spec;
         } catch (e) { page.replaceChildren(h("div", { class: "card empty" }, e.message)); return; }
       }
@@ -874,6 +880,67 @@
     return form;
   }
 
+  // Check and alert settings of a config.yaml monitor, stored in the database
+  // on top of the file. Empty fields keep the config value.
+  function overrideForm(d) {
+    const m = d.summary, base = d.base || {}, o = d.override || {};
+    const name = m.name;
+    const durStr = (v) => (v ? prettyDur(v) : "");
+    const fromCfg = (v) => t("config.yaml: {v}", { v: v });
+    const offOr = (v) => (v ? String(v) : t("off"));
+    const f = {
+      interval: h("input", { value: durStr(o.interval), placeholder: durStr(base.interval), autocomplete: "off", spellcheck: "false" }),
+      timeout: h("input", { value: durStr(o.timeout), placeholder: durStr(base.timeout), autocomplete: "off", spellcheck: "false" }),
+      latency: h("input", { value: o.max_latency_ms ?? "", type: "number", min: 0, inputmode: "numeric", placeholder: offOr(base.max_latency_ms) }),
+      ssl: h("input", { value: o.ssl_warn_days ?? "", type: "number", min: 0, inputmode: "numeric", placeholder: offOr(base.ssl_warn_days) }),
+      fail: h("input", { value: o.fail_threshold ?? "", type: "number", min: 1, inputmode: "numeric", placeholder: String(base.fail_threshold || "") }),
+      ok: h("input", { value: o.ok_threshold ?? "", type: "number", min: 1, inputmode: "numeric", placeholder: String(base.ok_threshold || "") }),
+      remind: h("input", { value: durStr(o.remind_every), placeholder: base.remind_every && base.remind_every !== "0s" ? durStr(base.remind_every) : "0s", autocomplete: "off", spellcheck: "false" }),
+    };
+    const err = h("div", { role: "alert" });
+    const save = h("button", { class: "btn primary", type: "submit" }, t("Save changes"));
+    const reset = h("button", { class: "btn", type: "button", disabled: !d.override }, icon("refresh"), t("Reset to config.yaml"));
+    const lim = (state.info && state.info.limits) || {};
+    const form = h("form", { class: "stack", novalidate: true },
+      h("div", {}, h("a", { class: "btn ghost sm", href: mLink(name) }, icon("back"), name)),
+      h("div", { class: "page-head" }, h("div", {}, h("h1", {}, t("Edit {name}", { name })),
+        h("p", { class: "sub" }, t("URL, method and headers stay in config.yaml. These settings are stored in pingbot's database and win over the file. Empty fields keep the config value.")))),
+      h("section", { class: "card card-pad stack" },
+        h("fieldset", {}, h("legend", {}, t("Checks")),
+          h("div", { class: "form-grid" },
+            field(t("Check every"), f.interval, fromCfg(durStr(base.interval)) + ". " + t("At least {min}.", { min: lim.min_interval || "5s" })),
+            field(t("Timeout"), f.timeout, fromCfg(durStr(base.timeout))),
+            field(t("Slow above, ms"), f.latency, fromCfg(offOr(base.max_latency_ms))),
+            field(t("Warn before cert expiry, days"), f.ssl, fromCfg(offOr(base.ssl_warn_days))))),
+        h("fieldset", {}, h("legend", {}, t("Alerts")),
+          h("div", { class: "form-grid" },
+            field(t("Alert after failed checks"), f.fail, fromCfg(base.fail_threshold)),
+            field(t("Recovered after good checks"), f.ok, fromCfg(base.ok_threshold)),
+            field(t("Remind while down"), f.remind, fromCfg(base.remind_every && base.remind_every !== "0s" ? durStr(base.remind_every) : t("off")))))),
+      err,
+      h("div", { class: "form-actions" }, reset, h("span", { class: "spacer" }), h("a", { class: "btn", href: mLink(name) }, t("Cancel")), save));
+
+    const num = (el) => (el.value === "" ? undefined : Number(el.value));
+    const str = (el) => el.value.trim() || undefined;
+    form.addEventListener("submit", busy(save, async () => {
+      err.replaceChildren();
+      const body = { interval: str(f.interval), timeout: str(f.timeout), max_latency_ms: num(f.latency), ssl_warn_days: num(f.ssl),
+        fail_threshold: num(f.fail), ok_threshold: num(f.ok), remind_every: str(f.remind) };
+      try {
+        await api("PUT", "api/v1/targets/" + encodeURIComponent(name) + "/override", body);
+        toast(t("Changes saved"));
+        go("/m/" + encodeURIComponent(name));
+      } catch (e) { err.replaceChildren(h("div", { class: "alert down" }, e.message)); }
+    }));
+    reset.addEventListener("click", busy(reset, async () => {
+      if (!(await confirmDialog(t("Reset to config.yaml?"), t("The settings changed here are removed and the values from config.yaml apply again."), t("Reset"), false))) return;
+      await api("DELETE", "api/v1/targets/" + encodeURIComponent(name) + "/override");
+      toast(t("Back to config.yaml values"));
+      go("/m/" + encodeURIComponent(name));
+    }));
+    return form;
+  }
+
   // ---------- incidents ----------
 
   function incidentsView() {
@@ -958,6 +1025,61 @@
 
   // ---------- settings ----------
 
+  const KIND_TEXT = {
+    down: ["Monitor is down", "After the failed checks in a row set for it."],
+    up: ["Monitor recovered", "With how long it was down."],
+    slow: ["Slow responses", "Slower than its limit, and back to normal."],
+    cert: ["Certificate expires soon", "And when it is renewed."],
+    remind: ["Reminders while down", "Repeats the alert so a long outage is not missed."],
+    flap: ["Flapping", "When a monitor keeps switching up and down, and when it settles."],
+  };
+
+  function notificationsCard() {
+    const box = h("div", { class: "card-pad" }, t("Loading…"));
+    const card = h("section", { class: "card" },
+      h("div", { class: "card-head" }, h("h2", {}, t("Telegram alerts")), h("span", { class: "muted small" }, t("The bot token stays in config.yaml."))), box);
+    (async () => {
+      let n;
+      try { n = await api("GET", "api/v1/notifications"); } catch (e) { box.replaceChildren(e.message); return; }
+      const statusBox = h("div", { class: "tg-standalone" });
+      const drawStatus = (tg) => statusBox.replaceChildren(telegramLine(tg));
+      drawStatus(n.telegram);
+      const chat = h("input", { value: n.chat_id, placeholder: n.config_chat_id, autocomplete: "off", spellcheck: "false", inputmode: "text" });
+      const checks = (n.kinds || Object.keys(KIND_TEXT)).map((k) => {
+        const cb = h("input", { type: "checkbox", checked: n.events[k] !== false });
+        const txt = KIND_TEXT[k] || [k, ""];
+        return { k, cb, el: h("label", { class: "check kind" }, cb, h("span", {}, h("span", {}, t(txt[0])), h("span", { class: "muted small" }, t(txt[1])))) };
+      });
+      const err = h("div", { role: "alert" });
+      const save = h("button", { class: "btn primary", type: "submit" }, t("Save"));
+      const test = h("button", { class: "btn", type: "button" }, icon("send"), t("Send test message"));
+      const form = h("form", { class: "stack" },
+        field(t("Chat ID"), chat, t("Empty uses config.yaml ({id}). A group id starts with -100.", { id: n.config_chat_id || "—" })),
+        h("fieldset", {}, h("legend", {}, t("Send alerts for")), h("div", { class: "kinds" }, checks.map((c) => c.el))),
+        err,
+        h("div", { class: "form-actions" }, test, save));
+      form.addEventListener("submit", busy(save, async () => {
+        err.replaceChildren();
+        const events = {};
+        for (const c of checks) events[c.k] = c.cb.checked;
+        try {
+          const r = await api("PUT", "api/v1/notifications", { chat_id: chat.value.trim(), events });
+          chat.value = r.chat_id; drawStatus(r.telegram);
+          toast(t("Alert settings saved"));
+        } catch (e) { err.replaceChildren(h("div", { class: "alert down" }, e.message)); }
+      }));
+      test.addEventListener("click", busy(test, async () => {
+        err.replaceChildren();
+        const r = await api("POST", "api/v1/notifications/test");
+        drawStatus(r.telegram);
+        if (r.ok) toast(t("Test message sent. Check the chat."));
+        else err.replaceChildren(h("div", { class: "alert down" }, t("Not sent: {e}", { e: r.telegram && r.telegram.code ? t("tg." + r.telegram.code) : r.error })));
+      }));
+      box.replaceChildren(h("div", { class: "stack" }, statusBox, form));
+    })();
+    return card;
+  }
+
   function settingsView() {
     const usersBox = h("div", {}, h("div", { class: "empty" }, t("Loading…")));
     async function loadUsers() {
@@ -1010,6 +1132,7 @@
 
     return h("div", { class: "stack" },
       h("div", { class: "page-head" }, h("div", {}, h("h1", {}, t("Settings")), h("p", { class: "sub" }, t("Signed in as {u}.", { u: state.user.username })))),
+      notificationsCard(),
       h("div", { class: "grid cols-2", style: "align-items:start" },
         h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, t("Your password"))), h("div", { class: "card-pad" }, pwForm)),
         h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, t("System"))),

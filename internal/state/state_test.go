@@ -542,3 +542,21 @@ func TestMuteEndAfterCloseDoesNotPanic(t *testing.T) {
 		t.Fatalf("closed manager must not summarize, got %v", msgs)
 	}
 }
+
+func TestSwitchedOffKindsAreNotSent(t *testing.T) {
+	m, n, s := newTestManager()
+	target := testTarget()
+	m.SetAlertKinds(map[Kind]bool{KindDown: false, KindUp: true})
+
+	apply(m, target, fail(), fail(), fail()) // DOWN: switched off
+	apply(m, target, ok(), ok())             // UP: still on
+	m.Close()
+
+	msgs := n.messages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "UP") {
+		t.Fatalf("want only the UP alert, got %v", msgs)
+	}
+	if len(s.opened) != 1 {
+		t.Fatalf("a switched-off alert must still record the incident, got %v", s.opened)
+	}
+}

@@ -77,6 +77,8 @@ func run(configPath string) error {
 
 	manager := state.NewManager(tg, db)
 	manager.RestoreMute(db.MuteUntil())
+	// Chat and alert types changed in the web UI win over config.yaml.
+	api.ApplyNotifications(api.LoadNotifications(db), cfg.Telegram.ChatID, tg, manager)
 	restoreState(manager, append(append([]config.Target{}, cfg.Targets...), uiTargets...), db)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -120,7 +122,7 @@ func run(configPath string) error {
 		TrustProxy: cfg.Server.TrustProxy,
 		Version:    buildVersion(),
 		Config:     cfg,
-		Telegram:   tg.Health,
+		Telegram:   tg,
 	}, db, mon, manager)
 	wg.Add(1)
 	go func() {

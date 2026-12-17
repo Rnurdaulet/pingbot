@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Rnurdaulet/pingbot/internal/redact"
@@ -24,7 +25,8 @@ const (
 
 type Client struct {
 	token   string
-	chatID  string
+	chatMu  sync.RWMutex
+	chatID  string // alerts chat; can be changed from the web UI
 	http    *http.Client
 	long    *http.Client // for long-polling getUpdates
 	baseURL string       // API root; default https://api.telegram.org
@@ -44,7 +46,18 @@ func New(token, chatID string) *Client {
 	}
 }
 
-func (c *Client) ChatID() string { return c.chatID }
+func (c *Client) ChatID() string {
+	c.chatMu.RLock()
+	defer c.chatMu.RUnlock()
+	return c.chatID
+}
+
+// SetChatID switches the alerts chat (and the chat allowed to send commands).
+func (c *Client) SetChatID(id string) {
+	c.chatMu.Lock()
+	defer c.chatMu.Unlock()
+	c.chatID = id
+}
 
 // Send sends a plain-text message (no parse_mode).
 func (c *Client) Send(text string) error {
@@ -55,9 +68,10 @@ func (c *Client) Send(text string) error {
 // limit is sent as several messages split at line breaks; buttons go on the last.
 func (c *Client) SendMessage(msg state.Message) error {
 	parts := SplitText(msg.Text, maxMessageRunes)
+	chat := c.ChatID() // one chat for all parts, even if it changes meanwhile
 	for i, part := range parts {
 		payload := map[string]any{
-			"chat_id": c.chatID,
+			"chat_id": chat,
 			"text":    part,
 		}
 		if msg.HTML {
@@ -342,7 +356,7 @@ func (c *Client) getUpdates(ctx context.Context, offset, timeoutSec int) ([]Upda
 
 // AllowedChat reports whether chatID matches the configured alerts chat.
 func (c *Client) AllowedChat(chatID int64) bool {
-	return strconv.FormatInt(chatID, 10) == c.chatID
+	return strconv.FormatInt(chatID, 10) == c.ChatID()
 }
 
 // Command extracts the bot command from a message (e.g. "/status@MyBot" → "status").

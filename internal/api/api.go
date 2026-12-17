@@ -23,7 +23,6 @@ import (
 	"github.com/Rnurdaulet/pingbot/internal/report"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 	"github.com/Rnurdaulet/pingbot/internal/store"
-	"github.com/Rnurdaulet/pingbot/internal/telegram"
 )
 
 type Options struct {
@@ -33,8 +32,9 @@ type Options struct {
 	TrustProxy bool
 	Version    string
 	Config     *config.Config
-	// Telegram reports the alert channel's health for the UI; nil = unknown.
-	Telegram func() telegram.Health
+	// Telegram is the alert channel: health for the UI, chat changes and
+	// test messages. Nil in tests.
+	Telegram Telegram
 }
 
 type Server struct {

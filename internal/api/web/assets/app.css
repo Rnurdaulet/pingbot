@@ -236,6 +236,14 @@ legend { font-weight: 600; font-size: 14px; margin-bottom: 12px; padding: 0; }
 .tg-line.degraded .tg-text > span:first-child { color: var(--warn); font-weight: 500; }
 .tg-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .tg-text .small { overflow-wrap: anywhere; }
+.tg-standalone .tg-line { border: 0; border-radius: 8px; }
+.badge.changed { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.kinds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; }
+@media (max-width: 720px) { .kinds { grid-template-columns: 1fr; } }
+.check.kind { align-items: flex-start; }
+.check.kind input { margin-top: 3px; }
+.check.kind > span { display: flex; flex-direction: column; gap: 2px; }
+.form-actions .spacer { flex: 1; }
 .tg-mute { display: flex; align-items: center; gap: 8px; }
 .tg-mute .badge svg { width: 13px; height: 13px; }
 .empty { padding: 48px 16px; text-align: center; color: var(--muted-fg); }

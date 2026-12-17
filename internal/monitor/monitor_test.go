@@ -75,12 +75,16 @@ func defaults() config.Defaults {
 }
 
 func setup(t *testing.T) (*Monitor, *fakeStore, string, context.CancelFunc) {
+	return setupWith(t, newFakeStore())
+}
+
+// setupWith builds a monitor on an existing store, like a restart.
+func setupWith(t *testing.T, fs *fakeStore) (*Monitor, *fakeStore, string, context.CancelFunc) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	mgr := state.NewManager(nopNotifier{}, nopStore{})
-	fs := newFakeStore()
 	m := New(ctx, defaults(), checker.New(), mgr, fs, nil)
 	t.Cleanup(func() { cancel(); m.Wait(); mgr.Close() })
 	return m, fs, srv.URL, cancel
@@ -236,5 +240,58 @@ func TestShutdownDoesNotRecordFailure(t *testing.T) {
 		if st.Status == state.Down {
 			t.Fatal("shutdown marked the target DOWN")
 		}
+	}
+}
+
+func TestOverrideConfigTarget(t *testing.T) {
+	m, fs, url, _ := setup(t)
+	cfgT := config.Target{Name: "api", URL: url}
+	defaults().Apply(&cfgT)
+	m.Start([]config.Target{cfgT}, nil)
+
+	iv, fail := config.Duration(20*time.Second), 5
+	e, err := m.SetOverride("API", &Override{Interval: &iv, FailThreshold: &fail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Target.Interval != iv || e.Target.FailThreshold != 5 || e.Override == nil {
+		t.Fatalf("override not applied: %+v", e)
+	}
+	if fs.settings[overridesKey] == "" {
+		t.Fatal("override not saved")
+	}
+	if base, _ := m.Base("api"); base.Interval != cfgT.Interval {
+		t.Fatalf("base changed: %v", base.Interval)
+	}
+
+	// Restored on the next start.
+	m2, _, _, _ := setupWith(t, fs)
+	m2.Start([]config.Target{cfgT}, nil)
+	if e, _ := m2.Get("api"); e.Target.FailThreshold != 5 || e.Override == nil {
+		t.Fatalf("override not restored: %+v", e)
+	}
+
+	// UI limits apply to overridden fields.
+	tooFast := config.Duration(time.Second)
+	if _, err := m.SetOverride("api", &Override{Interval: &tooFast}); err == nil {
+		t.Fatal("1s interval accepted")
+	}
+
+	// Reset brings back the config values.
+	e, err = m.SetOverride("api", nil)
+	if err != nil || e.Override != nil || e.Target.FailThreshold != cfgT.FailThreshold {
+		t.Fatalf("reset: %+v %v", e, err)
+	}
+}
+
+func TestOverrideOnlyForConfigTargets(t *testing.T) {
+	m, _, url, _ := setup(t)
+	m.Start(nil, nil)
+	if _, err := m.Add(config.Target{Name: "ui", URL: url}); err != nil {
+		t.Fatal(err)
+	}
+	fail := 2
+	if _, err := m.SetOverride("ui", &Override{FailThreshold: &fail}); err == nil {
+		t.Fatal("override of a UI target accepted")
 	}
 }

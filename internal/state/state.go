@@ -99,6 +99,7 @@ type Manager struct {
 	suppressed bool         // an alert was dropped during the current mute
 	muteTimer  *time.Timer
 	closed     bool
+	off        map[Kind]bool // alert types switched off in the UI
 }
 
 func NewManager(notifier Notifier, store Store) *Manager {
@@ -187,6 +188,18 @@ func (m *Manager) Restore(target string, status Status, since time.Time) {
 	// lastAlert = since: a target that has been down longer than remind_every
 	// gets a reminder on the first check after a restart.
 	m.targets[target] = &tracker{status: status, since: since, lastAlert: since}
+}
+
+// SetAlertKinds switches alert types on or off. Kinds not in the map stay on.
+func (m *Manager) SetAlertKinds(on map[Kind]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.off = map[Kind]bool{}
+	for k, v := range on {
+		if !v {
+			m.off[k] = true
+		}
+	}
 }
 
 // RestoreMute re-applies a persisted mute deadline after a restart.
@@ -310,7 +323,7 @@ func (m *Manager) transitionDown(t config.Target, tr *tracker, r checker.Result,
 	if wasUnknown {
 		msg += "\n(first check after startup)"
 	}
-	m.notifyChange(t, tr, now, Message{Text: msg, HTML: true, Buttons: downButtons(t.Name)})
+	m.notifyChange(t, tr, now, Message{Text: msg, HTML: true, Buttons: downButtons(t.Name), Kind: KindDown})
 }
 
 // transitionUp handles recovery from down or degraded.
@@ -327,15 +340,18 @@ func (m *Manager) transitionUp(t config.Target, tr *tracker, r checker.Result, n
 
 	name := html.EscapeString(t.Name)
 	var text string
+	kind := KindSlow
 	switch {
 	case from == Down:
+		kind = KindUp
 		text = fmt.Sprintf("🟢 <b>%s</b> UP\ndown for %s\nlatency %dms", name, formatDuration(lasted), r.Latency.Milliseconds())
 	case cause == checker.CauseSSL:
+		kind = KindCert
 		text = fmt.Sprintf("🟢 <b>%s</b> OK\ncertificate renewed (warning lasted %s)", name, formatDuration(lasted))
 	default:
 		text = fmt.Sprintf("🟢 <b>%s</b> OK\nlatency back to normal: %dms (was slow for %s)", name, r.Latency.Milliseconds(), formatDuration(lasted))
 	}
-	m.notifyChange(t, tr, now, Message{Text: text, HTML: true})
+	m.notifyChange(t, tr, now, Message{Text: text, HTML: true, Kind: kind})
 }
 
 // transitionDegraded handles up/unknown → degraded and down → degraded.
@@ -356,11 +372,20 @@ func (m *Manager) transitionDegraded(t config.Target, tr *tracker, r checker.Res
 	slog.Info("target degraded", "target", t.Name, "reason", reason)
 
 	text := fmt.Sprintf("🟡 <b>%s</b> %s\n%s", html.EscapeString(t.Name), degradedLabel(r.Cause), html.EscapeString(reason))
+	kind := degradedKind(r.Cause)
 	if from == Down {
+		kind = KindUp // it is a recovery first
 		text = fmt.Sprintf("🟡 <b>%s</b> UP, but %s\ndown for %s\n%s", html.EscapeString(t.Name),
 			strings.ToLower(degradedLabel(r.Cause)), formatDuration(lasted), html.EscapeString(reason))
 	}
-	m.notifyChange(t, tr, now, Message{Text: text, HTML: true})
+	m.notifyChange(t, tr, now, Message{Text: text, HTML: true, Kind: kind})
+}
+
+func degradedKind(cause string) Kind {
+	if cause == checker.CauseSSL {
+		return KindCert
+	}
+	return KindSlow
 }
 
 func degradedReason(t config.Target, r checker.Result) string {
@@ -399,6 +424,7 @@ func (m *Manager) notifyChange(t config.Target, tr *tracker, now time.Time, msg 
 					html.EscapeString(t.Name), len(tr.changes), formatDuration(t.FlapWindow), tr.status, formatDuration(stableFor(t))),
 				HTML:    true,
 				Buttons: downButtons(t.Name),
+				Kind:    KindFlap,
 			})
 			return
 		}
@@ -426,7 +452,7 @@ func (m *Manager) checkFlapEndLocked(t config.Target, tr *tracker, now time.Time
 	if tr.reason != "" {
 		text += "\n" + html.EscapeString(tr.reason)
 	}
-	msg := Message{Text: text, HTML: true}
+	msg := Message{Text: text, HTML: true, Kind: KindFlap}
 	if tr.status == Down {
 		msg.Buttons = downButtons(t.Name)
 	}
@@ -446,7 +472,7 @@ func (m *Manager) remindLocked(t config.Target, tr *tracker, now time.Time) {
 
 	name := html.EscapeString(t.Name)
 	lasted := formatDuration(now.Sub(tr.since))
-	msg := Message{HTML: true}
+	msg := Message{HTML: true, Kind: KindRemind}
 	if tr.status == Down {
 		msg.Text = fmt.Sprintf("🔴 <b>%s</b> still DOWN (for %s)\n%s", name, lasted, html.EscapeString(tr.reason))
 		msg.Buttons = downButtons(t.Name)
@@ -598,6 +624,10 @@ func (m *Manager) muted() bool {
 // notify delivers an alert, or remembers that it was dropped while muted.
 // Caller holds m.mu.
 func (m *Manager) notify(msg Message) {
+	if msg.Kind != "" && m.off[msg.Kind] {
+		slog.Info("alert type switched off, not sent", "kind", msg.Kind, "alert", firstLine(msg.Text))
+		return
+	}
 	if m.muted() {
 		m.suppressed = true
 		slog.Info("alert suppressed (muted)", "alert", firstLine(msg.Text))
