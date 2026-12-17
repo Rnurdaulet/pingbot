@@ -163,8 +163,18 @@ func TestAuthRequiredAndCSRF(t *testing.T) {
 		t.Fatalf("overview without session: %d", r.code)
 	}
 	e.setup()
-	if r := e.do("GET", "/api/v1/overview", nil); r.code != 200 {
+	r := e.do("GET", "/api/v1/overview", nil)
+	if r.code != 200 {
 		t.Fatalf("overview: %d %s", r.code, r.body)
+	}
+	var ov struct {
+		Telegram struct {
+			Status string `json:"status"`
+		} `json:"telegram"`
+	}
+	r.json(t, &ov)
+	if ov.Telegram.Status != "unknown" { // no Telegram hook in tests
+		t.Fatalf("overview telegram: %+v", ov.Telegram)
 	}
 	noCSRF := func(r *http.Request) { r.Header.Del(csrfHeader) }
 	if r := e.do("POST", "/api/v1/mute", map[string]string{"duration": "1h"}, noCSRF); r.code != 403 {

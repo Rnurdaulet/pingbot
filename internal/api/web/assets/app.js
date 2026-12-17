@@ -57,6 +57,11 @@
     monitor: "M4 5h16v11H4zM9 20h6M12 16v4",
     logout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
     external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+    send: "M21 3 3 10.5l7 2.5 2.5 7L21 3zM10 13l4-4",
+    alert: "M12 3 2 20h20L12 3zM12 10v4M12 17.5v.01",
+    check: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8 12l3 3 5-6",
+    clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2",
+    chevron: "M9 6l6 6-6 6",
   };
   function icon(name) {
     return s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
@@ -256,7 +261,8 @@
           h("div", { class: "spacer" }),
           h("button", { class: "btn ghost icon", type: "button", onclick: cycleTheme, "aria-label": "Theme: " + theme, title: "Theme: " + theme },
             icon(theme === "dark" ? "moon" : theme === "light" ? "sun" : "monitor")),
-          h("button", { class: "btn ghost icon", type: "button", "aria-label": "Sign out", title: "Sign out " + state.user.username, onclick: logout }, icon("logout")))),
+          h("span", { class: "who muted small truncate", translate: "no" }, state.user.username),
+          h("button", { class: "btn ghost sm", type: "button", title: "Sign out " + state.user.username, onclick: logout }, icon("logout"), h("span", { class: "hide-sm" }, "Sign out")))),
       h("main", { class: "main", id: "main", tabindex: "-1" }, page));
   }
 
@@ -319,51 +325,112 @@
 
   // ---------- dashboard ----------
 
+  // Worst first: what needs attention is at the top.
+  const STATUS_ORDER = { down: 0, degraded: 1, pending: 2, up: 3, paused: 4 };
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function sourceChip(t) {
+    return t.source === "config" ? h("span", { class: "badge", title: "Defined in config.yaml. Edit it there." }, "config") : null;
+  }
+
+  // One line on whether alerts reach Telegram.
+  function telegramLine(tg, mutedUntil, onUnmute) {
+    tg = tg || { status: "unknown" };
+    let cls = "ok", text, hint = null;
+    if (tg.status === "error") {
+      cls = "down"; text = "Alerts are not reaching Telegram.";
+      hint = tg.problem || tg.error;
+    } else if (tg.status === "warning") {
+      cls = "degraded"; text = "Alerts work, but bot commands are not received.";
+      hint = tg.problem || tg.error;
+    } else if (tg.status === "ok") {
+      text = tg.last_sent ? "Alerts go to Telegram. Last sent " + ago(tg.last_sent) + "." : "Telegram is connected. No alerts sent yet.";
+    } else {
+      cls = "idle"; text = "Telegram: waiting for the first contact.";
+    }
+    const line = h("div", { class: "tg-line " + cls },
+      icon(cls === "ok" ? "send" : "alert"),
+      h("div", { class: "tg-text" }, h("span", {}, text), hint ? h("span", { class: "muted small", title: tg.error || "" }, hint) : null));
+    if (mutedUntil) {
+      const un = h("button", { class: "btn sm", type: "button" }, icon("bell"), "Unmute");
+      un.addEventListener("click", busy(un, onUnmute));
+      line.append(h("div", { class: "tg-mute" }, h("span", { class: "badge degraded" }, icon("bellOff"), "Muted until " + fmtDateTime.format(new Date(mutedUntil))), un));
+    }
+    return line;
+  }
+
+  // The answer to "is everything fine?" in one card.
+  function summaryCard(d) {
+    const by = { up: [], down: [], degraded: [], paused: [], pending: [] };
+    for (const t of d.targets) (by[t.status] || by.pending).push(t);
+    const active = d.targets.length - by.paused.length;
+    let cls, title, list = [];
+    if (!d.targets.length) {
+      cls = "idle"; title = "No monitors yet";
+    } else if (by.down.length) {
+      cls = "down"; title = by.down.length === 1 ? "1 monitor is down" : by.down.length + " monitors are down";
+      list = by.down.concat(by.degraded);
+    } else if (by.degraded.length) {
+      cls = "degraded"; title = by.degraded.length === 1 ? "1 monitor needs attention" : by.degraded.length + " monitors need attention";
+      list = by.degraded;
+    } else if (by.pending.length && !by.up.length) {
+      cls = "idle"; title = "Waiting for the first checks…";
+    } else if (!active) {
+      cls = "idle"; title = "All monitors are paused";
+    } else {
+      cls = "ok"; title = active === 1 ? "The monitor is up" : "All " + active + " monitors are up";
+    }
+    const extra = [];
+    if (by.paused.length && active) extra.push(plural(by.paused.length, "paused", "paused"));
+    if (by.pending.length && (by.up.length || by.down.length)) extra.push(by.pending.length + " waiting for a check");
+    const tgBroken = d.telegram && d.telegram.status === "error";
+    return h("section", { class: "card summary " + cls + (tgBroken ? " tg-broken" : "") },
+      h("div", { class: "summary-head" },
+        h("span", { class: "summary-icon" }, icon(cls === "ok" ? "check" : cls === "idle" ? "clock" : "alert")),
+        h("div", {}, h("h2", {}, title), extra.length ? h("p", { class: "muted small" }, extra.join(" · ")) : null)),
+      list.length ? h("ul", { class: "summary-list" }, list.map((t) => h("li", {},
+        h("a", { href: mLink(t.name) }, h("span", { class: "dot " + t.status }), h("strong", { class: "truncate" }, t.name)),
+        h("span", { class: "muted small truncate" }, [statusLabel(t) + (t.since ? " for " + dur((Date.now() - new Date(t.since)) / 1000) : ""), t.reason || t.last_error].filter(Boolean).join(" · "))))) : null,
+      telegramLine(d.telegram, d.muted_until, async () => { await api("DELETE", "api/v1/mute"); toast("Alerts unmuted"); d.reload(); }));
+  }
+
   function dashboardView() {
     const page = h("div", { class: "stack" });
     const view = { filter: "all", q: "", data: null };
     const listBox = h("div");
     const head = h("div");
-    const stats = h("div", { class: "grid cols-4" });
+    const summary = h("div");
     const search = h("input", { type: "search", placeholder: "Search monitors…", "aria-label": "Search monitors", autocomplete: "off",
       oninput: () => { view.q = search.value.trim().toLowerCase(); drawList(); } });
-    const filters = ["all", "down", "degraded", "up", "paused"];
-    const seg = h("div", { class: "seg", role: "group", "aria-label": "Filter by status" },
-      filters.map((f) => h("button", { type: "button", "aria-pressed": f === "all" ? "true" : "false",
-        onclick: (ev) => { view.filter = f; seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", b === ev.currentTarget)); drawList(); } },
-      f === "all" ? "All" : STATUS_LABEL[f])));
+    const seg = h("div", { class: "seg", role: "group", "aria-label": "Filter by status" });
 
-    page.append(head, stats, h("section", { class: "card", "aria-label": "Monitors" }, h("div", { class: "toolbar" }, search, seg), listBox));
+    page.append(head, summary, h("section", { class: "card", "aria-label": "Monitors" }, h("div", { class: "toolbar" }, search, seg), listBox));
 
     function drawHead() {
       const d = view.data;
       const actions = h("div", { class: "row wrap" });
-      if (d && d.muted_until) {
-        actions.append(h("span", { class: "badge degraded" }, "Alerts muted until " + fmtDateTime.format(new Date(d.muted_until))));
-        const un = h("button", { class: "btn", type: "button" }, icon("bell"), "Unmute");
-        un.addEventListener("click", busy(un, async () => { await api("DELETE", "api/v1/mute"); toast("Alerts unmuted"); load(); }));
-        actions.append(un);
-      } else {
-        actions.append(h("button", { class: "btn", type: "button", onclick: () => muteDialog(load) }, icon("bellOff"), "Mute alerts"));
-      }
+      if (!(d && d.muted_until)) actions.append(h("button", { class: "btn", type: "button", onclick: () => muteDialog(load) }, icon("bellOff"), "Mute alerts"));
       actions.append(h("a", { class: "btn primary", href: "#/new" }, icon("plus"), "New monitor"));
       const n = d ? d.targets.length : 0;
       head.replaceChildren(h("div", { class: "page-head" },
-        h("div", {}, h("h1", {}, "Monitors"), h("p", { class: "sub" }, d ? n + (n === 1 ? " monitor" : " monitors") + " on " + d.host : "Loading…")),
+        h("div", {}, h("h1", {}, "Monitors"), h("p", { class: "sub" }, d ? plural(n, "monitor", "monitors") + " on " + d.host : "Loading…")),
         actions));
     }
 
-    function drawStats() {
-      const c = { up: 0, down: 0, degraded: 0, paused: 0 };
+    // Filters show counts; empty ones stay visible but are disabled.
+    function drawFilters() {
+      const c = { all: view.data.targets.length, down: 0, degraded: 0, up: 0, paused: 0 };
       for (const t of view.data.targets) if (c[t.status] !== undefined) c[t.status]++;
-      const card = (label, value, cls) => h("div", { class: "card card-pad stat" }, h("div", { class: "label" }, label), h("div", { class: "value " + (cls || "") }, value));
-      stats.replaceChildren(card("Up", c.up), card("Down", c.down), card("Degraded", c.degraded), card("Paused", c.paused));
+      if (view.filter !== "all" && !c[view.filter]) view.filter = "all";
+      seg.replaceChildren(...["all", "down", "degraded", "up", "paused"].map((f) => h("button", {
+        type: "button", "aria-pressed": f === view.filter ? "true" : "false", disabled: f !== "all" && !c[f],
+        onclick: () => { view.filter = f; drawFilters(); drawList(); },
+      }, f === "all" ? "All" : STATUS_LABEL[f], h("span", { class: "count" }, c[f]))));
     }
 
     function drawList() {
       const d = view.data;
       if (!d) return;
-      let list = d.targets;
+      let list = d.targets.slice().sort((a, b) => (STATUS_ORDER[a.status] ?? 2) - (STATUS_ORDER[b.status] ?? 2));
       if (view.filter !== "all") list = list.filter((t) => t.status === view.filter);
       if (view.q) list = list.filter((t) => t.name.toLowerCase().includes(view.q) || t.url.toLowerCase().includes(view.q));
       if (!d.targets.length) {
@@ -372,22 +439,29 @@
         return;
       }
       if (!list.length) { listBox.replaceChildren(h("div", { class: "empty" }, "No monitors match.")); return; }
-      listBox.replaceChildren(h("ul", { class: "mon-list" }, list.map((t) => h("li", {},
-        h("a", { class: "mon", href: mLink(t.name) },
-          h("div", { class: "truncate" },
-            h("div", { class: "name" }, h("span", { class: "dot " + t.status, title: statusLabel(t) }), h("span", { class: "sr-only" }, statusLabel(t) + ": "),
-              h("span", { class: "truncate" }, t.name), t.source === "config" ? h("span", { class: "badge", title: "Defined in config.yaml" }, "yaml") : null,
-              t.flapping ? h("span", { class: "badge degraded" }, "flapping") : null),
-            h("div", { class: "url truncate" }, t.method + " " + t.url)),
-          h("div", { class: "bars-cell" }, bars(t.bars, { label: "Last 24 hours" })),
-          h("div", { class: "right" }, h("div", {}, pct(t.uptime["24h"])), h("div", { class: "muted small" }, "24h")),
-          h("div", { class: "right lat" }, h("div", {}, t.status === "down" || t.paused || t.last_error ? "—" : ms(t.latency_ms)), h("div", { class: "muted small" }, ago(t.last_check))))))));
+      listBox.replaceChildren(
+        h("div", { class: "mon mon-head", "aria-hidden": "true" },
+          h("span", {}, "Monitor"), h("span", { class: "bars-cell" }, "Last 24 hours"), h("span", { class: "right" }, "Uptime"), h("span", { class: "right lat" }, "Response")),
+        h("ul", { class: "mon-list" }, list.map((t) => {
+          const bad = t.status === "down" || t.status === "degraded";
+          return h("li", {}, h("a", { class: "mon" + (bad ? " " + t.status : ""), href: mLink(t.name) },
+            h("div", { class: "mon-main" },
+              h("div", { class: "name" }, badge(t), h("span", { class: "truncate" }, t.name), sourceChip(t),
+                t.flapping ? h("span", { class: "badge degraded", title: "State changes often; alerts are held until it is stable." }, "flapping") : null),
+              bad && (t.reason || t.last_error)
+                ? h("div", { class: "why truncate" }, t.reason || t.last_error)
+                : h("div", { class: "url truncate" }, t.method + " " + t.url)),
+            h("div", { class: "bars-cell" }, bars(t.bars, { label: "Last 24 hours" })),
+            h("div", { class: "right" }, h("div", {}, pct(t.uptime["24h"]))),
+            h("div", { class: "right lat" }, h("div", {}, t.status === "down" || t.paused || t.last_error ? "—" : ms(t.latency_ms)), h("div", { class: "muted small" }, ago(t.last_check)))));
+        })));
     }
 
     async function load() {
       try {
         view.data = await api("GET", "api/v1/overview");
-        drawHead(); drawStats(); drawList();
+        view.data.reload = load;
+        drawHead(); summary.replaceChildren(summaryCard(view.data)); drawFilters(); drawList();
       } catch (e) {
         if (!view.data) listBox.replaceChildren(h("div", { class: "empty" }, e.message));
       }
@@ -479,7 +553,7 @@
             t.reason ? h("p", {}, t.reason) : null, t.last_error && t.last_error !== t.reason ? h("p", { class: "small" }, t.last_error) : null)));
       }
       if (t.flapping) notices.push(h("div", { class: "alert degraded" }, "Flapping: the state changes often, so alerts for this monitor are paused until it is stable."));
-      if (!ui) notices.push(h("div", { class: "alert info" }, "Defined in config.yaml. Edit it there and restart pingbot; you can still pause it here."));
+      if (!ui) notices.push(h("div", { class: "alert info" }, "This monitor comes from config.yaml, so it is edited there (restart pingbot after). Here you can check it now or pause it."));
 
       const stat = (label, value, sub) => h("div", { class: "card card-pad stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "muted small" }, sub) : null);
       const seg = h("div", { class: "seg", role: "group", "aria-label": "Time range" },
@@ -490,16 +564,16 @@
         h("div", {}, h("a", { class: "btn ghost sm", href: "#/" }, icon("back"), "Monitors")),
         h("div", { class: "page-head" },
           h("div", { style: "min-width:0" },
-            h("div", { class: "detail-title" }, h("h1", { class: "truncate" }, t.name), badge(t), !ui ? h("span", { class: "badge" }, "yaml") : null),
+            h("div", { class: "detail-title" }, h("h1", { class: "truncate" }, t.name), badge(t), sourceChip(t)),
             h("p", { class: "sub mono truncate" }, t.method + " " + t.url),
-            h("p", { class: "sub small" }, "Every " + t.interval + (t.last_check ? " · last check " + ago(t.last_check) : "") + (t.max_latency_ms ? " · slow above " + t.max_latency_ms + " ms" : ""))),
+            h("p", { class: "sub small" }, "Checked every " + prettyDur(t.interval) + (t.last_check ? " · last check " + ago(t.last_check) : "") + (t.max_latency_ms ? " · slow above " + t.max_latency_ms + " ms" : ""))),
           actions),
         ...notices,
         h("div", { class: "grid cols-4" },
           stat("Uptime 24h", pct(t.uptime["24h"])), stat("Uptime 7 days", pct(t.uptime["7d"])),
           stat("Uptime 30 days", pct(t.uptime["30d"])), stat("Avg response 24h", ms(t.avg_latency_24h), t.status_code ? "last status " + t.status_code : null)),
         h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Response time"), seg), h("div", { class: "card-pad" }, chartBox)),
-        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Last 24 hours")),
+        h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Last 24 hours"), h("span", { class: "muted small" }, "One bar = 30 minutes")),
           h("div", { class: "card-pad" }, bars(t.bars, { tall: true, label: "Last 24 hours, 30 minute slots" }), h("div", { class: "bars-legend" }, h("span", {}, "24h ago"), h("span", {}, "now")))),
         h("div", { class: "grid cols-2" }, incidentsCard(d.incidents), checksCard(d.checks)));
       drawChart();
@@ -711,7 +785,7 @@
       return t;
     }
 
-    const testBtn = h("button", { class: "btn", type: "button" }, "Test");
+    const testBtn = h("button", { class: "btn", type: "button" }, icon("refresh"), "Test");
     testBtn.addEventListener("click", busy(testBtn, async () => {
       err.replaceChildren(); testOut.replaceChildren(h("span", { class: "muted" }, "Checking…"));
       try {
@@ -725,29 +799,44 @@
     }));
 
     const saveBtn = h("button", { class: "btn primary", type: "submit" }, originalName ? "Save changes" : "Create monitor");
+    // Only name and URL are needed; the rest has defaults and stays folded
+    // unless this monitor already changes something there.
+    const custom = Object.keys(spec.headers || {}).length || spec.body || (spec.method && spec.method !== "GET") ||
+      spec.interval || spec.timeout || spec.max_latency_ms || spec.fail_threshold || spec.ok_threshold || spec.remind_every ||
+      (spec.follow_redirects !== null && spec.follow_redirects !== undefined) || (spec.ssl_warn_days !== null && spec.ssl_warn_days !== undefined) ||
+      (spec.expect_status && spec.expect_status.join(",") !== "200");
+    const advanced = h("details", { class: "card advanced", open: !!custom },
+      h("summary", {}, icon("chevron"), h("div", {}, h("span", { class: "summary-title" }, "Advanced settings"),
+        h("span", { class: "muted small" }, "Method, headers, check interval, alert thresholds. Empty fields use the defaults."))),
+      h("div", { class: "card-pad stack" },
+        h("fieldset", {}, h("legend", {}, "Request"),
+          h("div", { class: "form-grid" },
+            field("Method", f.method),
+            field("Expected status", f.expect, "Comma separated, e.g. 200, 204."),
+            h("div", { class: "full" }, h("div", { class: "field" }, h("span", { style: "font-weight:500;font-size:13px" }, "Headers"), headerRows,
+              h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), "Add header")))),
+            h("div", { class: "full" }, bodyField),
+            field("Follow redirects", f.follow, "Automatic: follow unless a 3xx is expected."))),
+        h("fieldset", {}, h("legend", {}, "Checks"),
+          h("div", { class: "form-grid" },
+            field("Check every", f.interval, "Like 30s, 2m. At least " + (lim.min_interval || "5s") + "."),
+            field("Timeout", f.timeout, "Up to " + (lim.max_timeout || "1m0s").replace("1m0s", "60s") + "."),
+            field("Slow above, ms", f.latency, "Marked slow when the response takes longer. Empty = off."),
+            field("Warn before cert expiry, days", f.ssl, "https only. 0 = off."))),
+        h("fieldset", {}, h("legend", {}, "Alerts"),
+          h("div", { class: "form-grid" },
+            field("Alert after failed checks", f.fail, "In a row. Filters out one-off blips."),
+            field("Recovered after good checks", f.ok, "In a row."),
+            field("Remind while down", f.remind, "Repeat the alert, e.g. 6h. 0s = off.")))));
     const form = h("form", { class: "stack", novalidate: true },
       h("div", { class: "page-head" },
         h("div", {}, h("h1", {}, originalName ? "Edit " + originalName : "New monitor"),
-          h("p", { class: "sub" }, "HTTP check with Telegram alerts. Empty fields use the defaults from config.yaml."))),
-      h("section", { class: "card card-pad" }, h("fieldset", {}, h("legend", {}, "Request"),
+          h("p", { class: "sub" }, "pingbot requests the URL on a schedule and sends a Telegram alert when it stops answering."))),
+      h("section", { class: "card card-pad" },
         h("div", { class: "form-grid" },
-          field("Name", f.name, "Shown in alerts and the dashboard."),
-          field("Method", f.method),
-          h("div", { class: "full" }, field("URL", f.url, "http or https.")),
-          h("div", { class: "full" }, h("div", { class: "field" }, h("span", { style: "font-weight:500;font-size:13px" }, "Headers"), headerRows,
-            h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), "Add header")))),
-          h("div", { class: "full" }, bodyField)))),
-      h("section", { class: "card card-pad" }, h("fieldset", {}, h("legend", {}, "Checks and alerts"),
-        h("div", { class: "form-grid" },
-          field("Check every", f.interval, "Like 30s, 2m. At least " + (lim.min_interval || "5s") + "."),
-          field("Timeout", f.timeout, "Up to " + (lim.max_timeout || "1m0s").replace("1m0s", "60s") + "."),
-          field("Expected status", f.expect, "Comma separated, e.g. 200, 204."),
-          field("Follow redirects", f.follow, "Automatic: follow unless a 3xx is expected."),
-          field("Slow above, ms", f.latency, "Degraded when the response is slower. Empty = off."),
-          field("Warn before cert expiry, days", f.ssl, "https only. 0 = off."),
-          field("DOWN after failed checks", f.fail),
-          field("UP after good checks", f.ok),
-          field("Remind while down", f.remind, "Repeat the alert, e.g. 6h. 0s = off.")))),
+          field("Name", f.name, "Shown in alerts and on the dashboard."),
+          field("URL", f.url, "http or https. Test it before saving."))),
+      advanced,
       err, testOut,
       h("div", { class: "form-actions" },
         h("a", { class: "btn", href: originalName ? mLink(originalName) : "#/" }, "Cancel"), testBtn, saveBtn));

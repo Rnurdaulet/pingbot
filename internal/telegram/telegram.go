@@ -29,6 +29,8 @@ type Client struct {
 	long    *http.Client // for long-polling getUpdates
 	baseURL string       // API root; default https://api.telegram.org
 	sleep   func(time.Duration)
+
+	health healthTracker
 }
 
 func New(token, chatID string) *Client {
@@ -170,6 +172,12 @@ func (c *Client) sleepFor(d time.Duration) {
 // postJSON posts payload. Network errors, HTTP 429, and HTTP 5xx are retried
 // (3 attempts). Other 4xx responses are returned immediately.
 func (c *Client) postJSON(method string, payload any) error {
+	err := c.post(method, payload)
+	c.health.record(method, err)
+	return err
+}
+
+func (c *Client) post(method string, payload any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -288,6 +296,14 @@ type getUpdatesResponse struct {
 
 // GetUpdates long-polls Telegram. timeoutSec is the Telegram long-poll wait (max ~35).
 func (c *Client) GetUpdates(ctx context.Context, offset, timeoutSec int) ([]Update, error) {
+	updates, err := c.getUpdates(ctx, offset, timeoutSec)
+	if ctx.Err() == nil { // a cancelled poll is shutdown, not a Telegram problem
+		c.health.record("getUpdates", err)
+	}
+	return updates, err
+}
+
+func (c *Client) getUpdates(ctx context.Context, offset, timeoutSec int) ([]Update, error) {
 	q := url.Values{}
 	q.Set("offset", strconv.Itoa(offset))
 	q.Set("timeout", strconv.Itoa(timeoutSec))

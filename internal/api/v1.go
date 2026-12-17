@@ -16,6 +16,7 @@ import (
 	"github.com/Rnurdaulet/pingbot/internal/report"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 	"github.com/Rnurdaulet/pingbot/internal/store"
+	"github.com/Rnurdaulet/pingbot/internal/telegram"
 )
 
 const maxMute = 7 * 24 * time.Hour
@@ -488,6 +489,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ store.
 	}
 	if until, ok := s.mgr.MuteInfo(); ok {
 		resp["muted_until"] = until.UTC()
+	}
+	if s.opts.Telegram != nil {
+		resp["telegram"] = s.opts.Telegram()
+	} else {
+		resp["telegram"] = telegram.Health{Status: "unknown"}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

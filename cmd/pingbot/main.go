@@ -120,6 +120,7 @@ func run(configPath string) error {
 		TrustProxy: cfg.Server.TrustProxy,
 		Version:    buildVersion(),
 		Config:     cfg,
+		Telegram:   tg.Health,
 	}, db, mon, manager)
 	wg.Add(1)
 	go func() {
