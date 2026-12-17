@@ -822,21 +822,16 @@
     const saveBtn = h("button", { class: "btn primary", type: "submit" }, originalName ? t("Save changes") : t("Create monitor"));
     // Only name and URL are needed; the rest has defaults and stays folded
     // unless this monitor already changes something there.
-    const custom = Object.keys(spec.headers || {}).length || spec.body || (spec.method && spec.method !== "GET") ||
-      spec.interval || spec.timeout || spec.max_latency_ms || spec.fail_threshold || spec.ok_threshold || spec.remind_every ||
+    const custom = spec.interval || spec.timeout || spec.max_latency_ms || spec.fail_threshold || spec.ok_threshold || spec.remind_every ||
       (spec.follow_redirects !== null && spec.follow_redirects !== undefined) || (spec.ssl_warn_days !== null && spec.ssl_warn_days !== undefined) ||
       (spec.expect_status && spec.expect_status.join(",") !== "200");
     const advanced = h("details", { class: "card advanced", open: !!custom },
       h("summary", {}, icon("chevron"), h("div", {}, h("span", { class: "summary-title" }, t("Advanced settings")),
-        h("span", { class: "muted small" }, t("Method, headers, check interval, alert thresholds. Empty fields use the defaults.")))),
+        h("span", { class: "muted small" }, t("Expected status, redirects, check interval, alert thresholds. Empty fields use the defaults.")))),
       h("div", { class: "card-pad stack" },
         h("fieldset", {}, h("legend", {}, t("Request")),
           h("div", { class: "form-grid" },
-            field(t("Method"), f.method),
             field(t("Expected status"), f.expect, t("Comma separated, e.g. 200, 204.")),
-            h("div", { class: "full" }, h("div", { class: "field" }, h("span", { style: "font-weight:500;font-size:13px" }, t("Headers")), headerRows,
-              h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), t("Add header"))))),
-            h("div", { class: "full" }, bodyField),
             field(t("Follow redirects"), f.follow, t("Automatic: follow unless a 3xx is expected.")))),
         h("fieldset", {}, h("legend", {}, t("Checks")),
           h("div", { class: "form-grid" },
@@ -853,10 +848,12 @@
       h("div", { class: "page-head" },
         h("div", {}, h("h1", {}, originalName ? t("Edit {name}", { name: originalName }) : t("New monitor")),
           h("p", { class: "sub" }, t("pingbot requests the URL on a schedule and sends a Telegram alert when it stops answering.")))),
-      h("section", { class: "card card-pad" },
-        h("div", { class: "form-grid" },
-          field(t("Name"), f.name, t("Shown in alerts and on the dashboard.")),
-          field("URL", f.url, t("http or https. Test it before saving.")))),
+      h("section", { class: "card card-pad stack" },
+        field(t("Name"), f.name, t("Shown in alerts and on the dashboard.")),
+        h("div", { class: "req-line" }, field(t("Method"), f.method), field("URL", f.url, t("http or https. Test it before saving."))),
+        h("div", { class: "field" }, h("span", { class: "field-label" }, t("Headers")), headerRows,
+          h("div", {}, h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), t("Add header")))),
+        bodyField),
       advanced,
       err, testOut,
       h("div", { class: "form-actions" },

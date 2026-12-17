@@ -177,6 +177,7 @@
       "Updated {t} · refreshes every minute": "Обновлено {t} · обновляется каждую минуту",
       "No status page here": "Здесь нет страницы статуса", "The status page is not enabled.": "Страница статуса не включена.",
       "Status is unavailable right now.": "Статус сейчас недоступен.",
+      "Expected status, redirects, check interval, alert thresholds. Empty fields use the defaults.": "Ожидаемый статус, редиректы, интервал проверок, пороги уведомлений. Пустые поля берут значения по умолчанию.",
       // alert settings and config overrides
       "From config.yaml, with check settings changed here.": "Из config.yaml, настройки проверок изменены здесь.",
       "config, changed": "конфиг, изменён",
@@ -344,6 +345,7 @@
       "Updated {t} · refreshes every minute": "Жаңартылды: {t} · әр минут сайын жаңарады",
       "No status page here": "Мұнда күй беті жоқ", "The status page is not enabled.": "Күй беті қосылмаған.",
       "Status is unavailable right now.": "Күй қазір қолжетімсіз.",
+      "Expected status, redirects, check interval, alert thresholds. Empty fields use the defaults.": "Күтілетін статус, қайта бағыттаулар, тексеру аралығы, хабарлама шектері. Бос өрістер әдепкі мәндерді алады.",
       // alert settings and config overrides
       "From config.yaml, with check settings changed here.": "config.yaml ішінен, тексеру баптаулары осында өзгертілген.",
       "config, changed": "конфиг, өзгертілген",

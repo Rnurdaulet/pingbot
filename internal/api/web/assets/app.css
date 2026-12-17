@@ -142,6 +142,8 @@ input[aria-invalid="true"] { border-color: var(--down); }
 .check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .form-grid .full { grid-column: 1 / -1; }
+.req-line { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; align-items: start; }
+.field-label { font-weight: 500; font-size: 13px; }
 @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 legend { font-weight: 600; font-size: 14px; margin-bottom: 12px; padding: 0; }
