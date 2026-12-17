@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,8 +145,17 @@ const (
 
 // Target is one monitored endpoint. YAML targets come from the config file;
 // the same struct, as JSON, describes targets created in the web UI.
+// Target types.
+const (
+	TypeHTTP = "http" // request a URL (default)
+	TypeTCP  = "tcp"  // open a TCP connection to url = "host:port"
+	TypePush = "push" // the monitored job calls pingbot's push URL every interval
+)
+
 type Target struct {
-	Name            string            `yaml:"name" json:"name"`
+	Name string `yaml:"name" json:"name"`
+	// Type is http (default), tcp or push.
+	Type            string            `yaml:"type" json:"type,omitempty"`
 	URL             string            `yaml:"url" json:"url"`
 	Method          string            `yaml:"method" json:"method"`
 	Headers         map[string]string `yaml:"headers" json:"headers,omitempty"`
@@ -160,6 +171,14 @@ type Target struct {
 	FailThreshold int       `yaml:"fail_threshold" json:"fail_threshold"`
 	OkThreshold   int       `yaml:"ok_threshold" json:"ok_threshold"`
 	RemindEvery   *Duration `yaml:"remind_every" json:"remind_every,omitempty"`
+	// HTTP content checks: the body must contain Keyword (or must not, with
+	// KeywordAbsent), and the JSON value at JSONPath must equal JSONValue.
+	Keyword       string `yaml:"keyword" json:"keyword,omitempty"`
+	KeywordAbsent bool   `yaml:"keyword_absent" json:"keyword_absent,omitempty"`
+	JSONPath      string `yaml:"json_path" json:"json_path,omitempty"`
+	JSONValue     string `yaml:"json_value" json:"json_value,omitempty"`
+	// PushToken is the secret part of a push target's URL (/api/push/<token>).
+	PushToken string `yaml:"push_token" json:"push_token,omitempty"`
 	// Resolved alerting policy (from the target or defaults).
 	Remind     time.Duration `yaml:"-" json:"-"`
 	FlapLimit  int           `yaml:"-" json:"-"`
@@ -311,6 +330,10 @@ func (c *Config) applyDefaults() {
 // Apply fills unset target fields from the defaults and resolves derived
 // values. Used for YAML targets and for targets created in the web UI.
 func (d Defaults) Apply(t *Target) {
+	t.Type = strings.ToLower(strings.TrimSpace(t.Type))
+	if t.Type == "" {
+		t.Type = TypeHTTP
+	}
 	t.Method = strings.ToUpper(strings.TrimSpace(t.Method))
 	if t.Method == "" {
 		t.Method = "GET"
@@ -401,9 +424,16 @@ func (c *Config) validate() error {
 	}
 
 	seen := make(map[string]bool, len(c.Targets))
+	tokens := map[string]bool{}
 	for _, t := range c.Targets {
 		if err := ValidateTarget(t); err != nil {
 			return err
+		}
+		if t.PushToken != "" {
+			if tokens[t.PushToken] {
+				return fmt.Errorf("target %q: push_token is used by another target", t.Name)
+			}
+			tokens[t.PushToken] = true
 		}
 		key := strings.ToLower(t.Name)
 		if seen[key] {
@@ -426,10 +456,7 @@ func ValidateTarget(t Target) error {
 	if len(t.Name) > 100 {
 		return fmt.Errorf("target %q: name is longer than 100 characters", t.Name)
 	}
-	if t.URL == "" {
-		return fmt.Errorf("target %q: url is required", t.Name)
-	}
-	if err := checkHTTPURL(t.URL); err != nil {
+	if err := validateKind(t); err != nil {
 		return fmt.Errorf("target %q: %w", t.Name, err)
 	}
 	if t.Interval <= 0 || t.Timeout <= 0 {
@@ -454,6 +481,70 @@ func ValidateTarget(t Target) error {
 	}
 	if t.Remind < 0 {
 		return fmt.Errorf("target %q: remind_every must be >= 0", t.Name)
+	}
+	return nil
+}
+
+// MinPushToken is the shortest accepted push token (it is the only secret).
+const MinPushToken = 16
+
+var pushTokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// validateKind checks the fields that depend on the target type.
+func validateKind(t Target) error {
+	httpOnly := t.Keyword != "" || t.KeywordAbsent || t.JSONPath != "" || t.JSONValue != "" || len(t.Headers) > 0 || t.Body != ""
+	switch t.Type {
+	case TypeHTTP, "":
+		if t.URL == "" {
+			return fmt.Errorf("url is required")
+		}
+		if err := checkHTTPURL(t.URL); err != nil {
+			return err
+		}
+		if t.JSONValue != "" && t.JSONPath == "" {
+			return fmt.Errorf("json_value needs json_path")
+		}
+		if t.KeywordAbsent && t.Keyword == "" {
+			return fmt.Errorf("keyword_absent needs a keyword")
+		}
+		if len(t.Keyword) > 1000 || len(t.JSONPath) > 200 || len(t.JSONValue) > 1000 {
+			return fmt.Errorf("keyword, json_path or json_value is too long")
+		}
+		if t.PushToken != "" {
+			return fmt.Errorf("push_token is only for type: push")
+		}
+	case TypeTCP:
+		if err := checkHostPort(t.URL); err != nil {
+			return err
+		}
+		if httpOnly || t.PushToken != "" {
+			return fmt.Errorf("headers, body, keyword and json checks are only for http targets")
+		}
+	case TypePush:
+		if t.URL != "" {
+			return fmt.Errorf("a push target has no url: the job calls pingbot")
+		}
+		if len(t.PushToken) < MinPushToken || !pushTokenRe.MatchString(t.PushToken) {
+			return fmt.Errorf("push_token must be at least %d characters of A-Z, a-z, 0-9, _ or -", MinPushToken)
+		}
+		if httpOnly {
+			return fmt.Errorf("headers, body, keyword and json checks are only for http targets")
+		}
+	default:
+		return fmt.Errorf("unknown type %q (use http, tcp or push)", t.Type)
+	}
+	return nil
+}
+
+// checkHostPort accepts "host:port" for tcp targets.
+func checkHostPort(raw string) error {
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return fmt.Errorf("url must be host:port for a tcp target, like db.example.com:5432")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("port must be 1-65535")
 	}
 	return nil
 }

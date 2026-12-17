@@ -295,3 +295,50 @@ func TestOverrideOnlyForConfigTargets(t *testing.T) {
 		t.Fatal("override of a UI target accepted")
 	}
 }
+
+func TestPushTarget(t *testing.T) {
+	m, fs, _, _ := setup(t)
+	tok := "push-token-0123456789"
+	cfgT := config.Target{Name: "nightly", Type: config.TypePush, PushToken: tok,
+		Interval: config.Duration(80 * time.Millisecond), Timeout: config.Duration(time.Second)}
+	defaults().Apply(&cfgT)
+	if err := config.ValidateTarget(cfgT); err != nil {
+		t.Fatal(err)
+	}
+	m.Start([]config.Target{cfgT}, nil)
+
+	// No push: missed intervals are recorded as failed checks.
+	waitFor(t, func() bool { return fs.count("nightly") >= 1 })
+
+	if _, err := m.Push("wrong-token-0123456789", false, ""); err != ErrUnknownPush {
+		t.Fatalf("wrong token: %v", err)
+	}
+	before := fs.count("nightly")
+	name, err := m.Push(tok, false, "")
+	if err != nil || name != "nightly" {
+		t.Fatalf("push: %q %v", name, err)
+	}
+	if fs.count("nightly") != before+1 {
+		t.Fatal("push not recorded")
+	}
+	if _, r, _ := m.CheckNow(context.Background(), "nightly"); r.Status != checker.OK {
+		t.Fatalf("check now right after a push: %v %q", r.Status, r.Err)
+	}
+}
+
+func TestPushUITargetGetsToken(t *testing.T) {
+	m, _, _, _ := setup(t)
+	m.Start(nil, nil)
+	e, err := m.Add(config.Target{Name: "job", Type: "push", Interval: config.Duration(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.Target.PushToken) < config.MinPushToken {
+		t.Fatalf("token not generated: %q", e.Target.PushToken)
+	}
+	// Switching to http drops the token.
+	e, err = m.Update("job", config.Target{Name: "job", Type: "http", URL: "https://example.com", PushToken: e.Target.PushToken})
+	if err != nil || e.Target.PushToken != "" {
+		t.Fatalf("switch to http: %+v %v", e.Target.PushToken, err)
+	}
+}

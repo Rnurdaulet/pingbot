@@ -51,10 +51,12 @@ type Entry struct {
 }
 
 type runner struct {
-	entry  Entry
-	base   config.Target // config.yaml version, before the override
-	cancel context.CancelFunc
-	done   chan struct{}
+	entry Entry
+	base  config.Target // config.yaml version, before the override
+	// push targets: when checks started and when the last push came.
+	started, lastPush time.Time
+	cancel            context.CancelFunc
+	done              chan struct{}
 }
 
 type Monitor struct {
@@ -131,10 +133,15 @@ func (m *Monitor) startLocked(r *runner) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	r.cancel, r.done = cancel, make(chan struct{})
 	t := r.entry.Target
+	r.started = time.Now()
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer close(r.done)
+		if t.Type == config.TypePush {
+			m.runPush(ctx, r, t)
+			return
+		}
 		m.run(ctx, t)
 	}()
 }
@@ -176,6 +183,11 @@ func (m *Monitor) checkOnce(ctx context.Context, t config.Target) {
 		// Our own network is down; counting this would raise a false DOWN.
 		return
 	}
+	m.record(t, r)
+}
+
+// record stores a check result and updates the alert state.
+func (m *Monitor) record(t config.Target, r checker.Result) {
 	if err := m.db.RecordCheck(t.Name, time.Now(), int(r.Status), r.Latency, r.StatusCode, r.Err); err != nil {
 		slog.Error("store record check", "target", t.Name, "error", err)
 	}
@@ -248,6 +260,12 @@ func (m *Monitor) Prepare(t config.Target) (config.Target, error) {
 		}
 	}
 	m.defaults.Apply(&t)
+	switch {
+	case t.Type != config.TypePush:
+		t.PushToken = "" // left over after switching the type
+	case t.PushToken == "":
+		t.PushToken = newPushToken()
+	}
 	if err := config.ValidateTarget(t); err != nil {
 		return t, err
 	}
@@ -270,6 +288,9 @@ func (m *Monitor) Add(t config.Target) (Entry, error) {
 	defer m.mu.Unlock()
 	if m.findLocked(t.Name) != nil {
 		return Entry{}, ErrExists
+	}
+	if t.PushToken != "" && m.pushTokenTakenLocked(t.PushToken, nil) {
+		return Entry{}, fmt.Errorf("push token is used by another target")
 	}
 	if err := m.db.SaveUITarget("", stripResolved(t)); err != nil {
 		return Entry{}, fmt.Errorf("save target: %w", err)
@@ -299,6 +320,9 @@ func (m *Monitor) Update(name string, t config.Target) (Entry, error) {
 	oldName := r.entry.Target.Name
 	if other := m.findLocked(t.Name); other != nil && other != r {
 		return Entry{}, ErrExists
+	}
+	if t.PushToken != "" && m.pushTokenTakenLocked(t.PushToken, r) {
+		return Entry{}, fmt.Errorf("push token is used by another target")
 	}
 	m.stopLocked(r)
 	if err := m.db.SaveUITarget(oldName, stripResolved(t)); err != nil {
@@ -387,6 +411,9 @@ func (m *Monitor) CheckNow(ctx context.Context, name string) (config.Target, che
 	if !ok {
 		return config.Target{}, checker.Result{}, ErrNotFound
 	}
+	if e.Target.Type == config.TypePush {
+		return e.Target, m.pushResult(e.Target.Name), nil
+	}
 	return e.Target, m.chk.Check(ctx, e.Target), nil
 }
 
@@ -395,6 +422,9 @@ func (m *Monitor) TestTarget(ctx context.Context, t config.Target) (checker.Resu
 	t, err := m.Prepare(t)
 	if err != nil {
 		return checker.Result{}, err
+	}
+	if t.Type == config.TypePush {
+		return checker.Result{}, fmt.Errorf("a push monitor cannot be tested: save it and call its push URL")
 	}
 	return m.chk.Check(ctx, t), nil
 }

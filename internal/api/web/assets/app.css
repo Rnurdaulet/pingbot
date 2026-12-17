@@ -143,6 +143,8 @@ input[aria-invalid="true"] { border-color: var(--down); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .form-grid .full { grid-column: 1 / -1; }
 .req-line { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; align-items: start; }
+.req-line:has(> [hidden]:first-child) { grid-template-columns: minmax(0, 1fr); }
+.req-line:has(> [hidden]:first-child + [hidden]) { display: none; }
 .field-label { font-weight: 500; font-size: 13px; }
 @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -246,6 +248,7 @@ legend { font-weight: 600; font-size: 14px; margin-bottom: 12px; padding: 0; }
 .check.kind input { margin-top: 3px; }
 .check.kind > span { display: flex; flex-direction: column; gap: 2px; }
 .form-actions .spacer { flex: 1; }
+.push-url { display: block; font-family: var(--mono); font-size: 12.5px; background: var(--muted); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; white-space: pre-wrap; margin: 0; }
 .tg-mute { display: flex; align-items: center; gap: 8px; }
 .tg-mute .badge svg { width: 13px; height: 13px; }
 .empty { padding: 48px 16px; text-align: center; color: var(--muted-fg); }
