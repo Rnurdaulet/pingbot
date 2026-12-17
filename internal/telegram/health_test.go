@@ -46,7 +46,7 @@ func TestHealth(t *testing.T) {
 	// 409 on polling: alerts still work, commands don't.
 	reply.Store([2]string{"409", `{"ok":false,"description":"Conflict: terminated by other getUpdates request"}`})
 	_, _ = c.GetUpdates(context.Background(), 0, 0)
-	if h := c.Health(); h.Status != "warning" || !strings.Contains(h.Problem, "Another process") {
+	if h := c.Health(); h.Status != "warning" || h.Code != "conflict" || !strings.Contains(h.Problem, "Another process") {
 		t.Fatalf("after 409: %+v", h)
 	}
 
@@ -63,7 +63,7 @@ func TestHealth(t *testing.T) {
 	reply.Store([2]string{"400", `{"ok":false,"description":"Bad Request: chat not found"}`})
 	_ = c.Send("hi")
 	h := c.Health()
-	if h.Status != "error" || !strings.Contains(h.Problem, "chat_id") {
+	if h.Status != "error" || h.Code != "chat_not_found" || !strings.Contains(h.Problem, "chat_id") {
 		t.Fatalf("after chat not found: %+v", h)
 	}
 	if strings.Contains(h.Error+h.Problem, "secret-token") {
@@ -76,7 +76,7 @@ func TestHealthBadTokenIsError(t *testing.T) {
 	c := healthServer(t, &reply)
 	reply.Store([2]string{"401", `{"ok":false,"error_code":401,"description":"Unauthorized"}`})
 	_, _ = c.GetUpdates(context.Background(), 0, 0)
-	if h := c.Health(); h.Status != "error" || !strings.Contains(h.Problem, "bot_token") {
+	if h := c.Health(); h.Status != "error" || h.Code != "bad_token" || !strings.Contains(h.Problem, "bot_token") {
 		t.Fatalf("bad token: %+v, want error about bot_token", h)
 	}
 }

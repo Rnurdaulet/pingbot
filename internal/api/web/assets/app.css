@@ -96,6 +96,8 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 @media (max-width: 860px) { .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid.cols-2 { grid-template-columns: 1fr; } }
 @media (max-width: 640px) { .topbar-in { gap: 10px; padding: 0 12px; } .main { padding: 20px 12px 48px; } .brand span, .hide-sm, .who { display: none; } }
 .who { max-width: 140px; }
+select.lang { width: auto; min-height: 30px; height: 30px; padding: 0 26px 0 8px; font-size: 12.5px; background-color: var(--bg); color: var(--fg); }
+.auth-lang { display: flex; justify-content: center; margin-top: 18px; }
 
 /* card */
 .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
