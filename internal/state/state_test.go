@@ -543,6 +543,24 @@ func TestMuteEndAfterCloseDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestSwitchedOffKindsAreNotSent(t *testing.T) {
+	m, n, s := newTestManager()
+	target := testTarget()
+	m.SetAlertKinds(map[Kind]bool{KindDown: false, KindUp: true})
+
+	apply(m, target, fail(), fail(), fail()) // DOWN: switched off
+	apply(m, target, ok(), ok())             // UP: still on
+	m.Close()
+
+	msgs := n.messages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "UP") {
+		t.Fatalf("want only the UP alert, got %v", msgs)
+	}
+	if len(s.opened) != 1 {
+		t.Fatalf("a switched-off alert must still record the incident, got %v", s.opened)
+	}
+}
+
 func TestRestoredCertWarningKeepsItsCause(t *testing.T) {
 	stored := "ssl cert expires in 13d (2027-01-09)"
 	cert := checker.Result{Status: checker.Slow, Err: "ssl cert expires in 12d (2027-01-09)", Cause: checker.CauseSSL}

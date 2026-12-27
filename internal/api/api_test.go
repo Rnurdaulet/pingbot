@@ -19,6 +19,7 @@ import (
 	"github.com/Rnurdaulet/pingbot/internal/monitor"
 	"github.com/Rnurdaulet/pingbot/internal/state"
 	"github.com/Rnurdaulet/pingbot/internal/store"
+	"github.com/Rnurdaulet/pingbot/internal/telegram"
 )
 
 func init() { pbkdf2Iterations = 1000 }
@@ -163,8 +164,18 @@ func TestAuthRequiredAndCSRF(t *testing.T) {
 		t.Fatalf("overview without session: %d", r.code)
 	}
 	e.setup()
-	if r := e.do("GET", "/api/v1/overview", nil); r.code != 200 {
+	r := e.do("GET", "/api/v1/overview", nil)
+	if r.code != 200 {
 		t.Fatalf("overview: %d %s", r.code, r.body)
+	}
+	var ov struct {
+		Telegram struct {
+			Status string `json:"status"`
+		} `json:"telegram"`
+	}
+	r.json(t, &ov)
+	if ov.Telegram.Status != "unknown" { // no Telegram hook in tests
+		t.Fatalf("overview telegram: %+v", ov.Telegram)
 	}
 	noCSRF := func(r *http.Request) { r.Header.Del(csrfHeader) }
 	if r := e.do("POST", "/api/v1/mute", map[string]string{"duration": "1h"}, noCSRF); r.code != 403 {
@@ -456,5 +467,92 @@ func TestLimiterExpires(t *testing.T) {
 	mu.Unlock()
 	if _, b := l.blocked("k"); b {
 		t.Fatal("should expire")
+	}
+}
+
+// fakeTelegram records chat changes and test messages.
+type fakeTelegram struct {
+	chat string
+	sent []string
+}
+
+func (f *fakeTelegram) Health() telegram.Health { return telegram.Health{Status: "ok"} }
+func (f *fakeTelegram) ChatID() string          { return f.chat }
+func (f *fakeTelegram) SetChatID(id string)     { f.chat = id }
+func (f *fakeTelegram) Send(text string) error  { f.sent = append(f.sent, text); return nil }
+
+func TestNotificationSettings(t *testing.T) {
+	e := newEnv(t)
+	tg := &fakeTelegram{chat: "1"}
+	e.srv.opts.Telegram = tg
+	e.setup()
+
+	var n struct {
+		ChatID       string          `json:"chat_id"`
+		ConfigChatID string          `json:"config_chat_id"`
+		Events       map[string]bool `json:"events"`
+	}
+	e.do("GET", "/api/v1/notifications", nil).json(t, &n)
+	if n.ChatID != "" || n.ConfigChatID != "1" || !n.Events["down"] || !n.Events["remind"] {
+		t.Fatalf("defaults: %+v", n)
+	}
+
+	if r := e.do("PUT", "/api/v1/notifications", map[string]any{"chat_id": "not a chat"}); r.code != 400 {
+		t.Fatalf("bad chat_id: %d", r.code)
+	}
+	if r := e.do("PUT", "/api/v1/notifications", map[string]any{"events": map[string]bool{"nope": true}}); r.code != 400 {
+		t.Fatalf("unknown kind: %d", r.code)
+	}
+	r := e.do("PUT", "/api/v1/notifications", map[string]any{"chat_id": "-1001234567890", "events": map[string]bool{"remind": false}})
+	if r.code != 200 {
+		t.Fatalf("save: %d %s", r.code, r.body)
+	}
+	if tg.chat != "-1001234567890" {
+		t.Fatalf("chat not applied: %q", tg.chat)
+	}
+	e.do("GET", "/api/v1/notifications", nil).json(t, &n)
+	if n.ChatID != "-1001234567890" || n.Events["remind"] || !n.Events["down"] {
+		t.Fatalf("after save: %+v", n)
+	}
+
+	// Saving the config chat again means "follow the config".
+	e.do("PUT", "/api/v1/notifications", map[string]any{"chat_id": "1"})
+	e.do("GET", "/api/v1/notifications", nil).json(t, &n)
+	if n.ChatID != "" || tg.chat != "1" {
+		t.Fatalf("config chat: %+v, client %q", n, tg.chat)
+	}
+
+	if r := e.do("POST", "/api/v1/notifications/test", nil); r.code != 200 || len(tg.sent) != 1 {
+		t.Fatalf("test message: %d, sent %v", r.code, tg.sent)
+	}
+}
+
+func TestOverrideAPI(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+
+	r := e.do("PUT", "/api/v1/targets/from-config/override", map[string]any{"interval": "45s", "fail_threshold": 4})
+	if r.code != 200 {
+		t.Fatalf("override: %d %s", r.code, r.body)
+	}
+	var d struct {
+		Summary  struct{ Interval string } `json:"summary"`
+		Override map[string]any            `json:"override"`
+		Base     map[string]any            `json:"base"`
+	}
+	e.do("GET", "/api/v1/targets/from-config", nil).json(t, &d)
+	if d.Override["fail_threshold"] != float64(4) || d.Base["fail_threshold"] != float64(3) || d.Summary.Interval != "45s" {
+		t.Fatalf("detail after override: %+v", d)
+	}
+	if r := e.do("PUT", "/api/v1/targets/from-config/override", map[string]any{"interval": "1s"}); r.code != 400 {
+		t.Fatalf("1s interval: %d", r.code)
+	}
+	if r := e.do("DELETE", "/api/v1/targets/from-config/override", nil); r.code != 200 {
+		t.Fatalf("reset: %d", r.code)
+	}
+	d.Override = nil
+	e.do("GET", "/api/v1/targets/from-config", nil).json(t, &d)
+	if d.Override != nil || d.Summary.Interval != "30s" {
+		t.Fatalf("after reset: %+v", d)
 	}
 }

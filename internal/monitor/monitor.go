@@ -45,10 +45,14 @@ type Entry struct {
 	Target config.Target `json:"target"`
 	Source string        `json:"source"`
 	Paused bool          `json:"paused"`
+	// Override is set for a config.yaml target changed in the UI; Target
+	// already includes it.
+	Override *Override `json:"override,omitempty"`
 }
 
 type runner struct {
 	entry  Entry
+	base   config.Target // config.yaml version, before the override
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -83,11 +87,21 @@ func New(ctx context.Context, defaults config.Defaults, chk *checker.Checker, mg
 // clashes with a config target is skipped with a warning.
 func (m *Monitor) Start(fromConfig []config.Target, fromUI []config.Target) {
 	paused := m.loadPaused()
+	overrides := m.loadOverrides()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for _, t := range fromConfig {
-		m.addLocked(Entry{Target: t, Source: SourceConfig, Paused: paused[t.Name]})
+	for _, base := range fromConfig {
+		e := Entry{Target: base, Source: SourceConfig, Paused: paused[base.Name]}
+		if o, ok := overrides[base.Name]; ok && !o.Empty() {
+			if merged := o.apply(base); o.validate(merged) != nil {
+				slog.Warn("stored override no longer valid, using config.yaml values", "target", base.Name)
+			} else {
+				e.Target, e.Override = merged, &o
+			}
+		}
+		m.addLocked(e)
+		m.targets[base.Name].base = base
 	}
 	sort.Slice(fromUI, func(i, j int) bool { return fromUI[i].Name < fromUI[j].Name })
 	for _, t := range fromUI {
