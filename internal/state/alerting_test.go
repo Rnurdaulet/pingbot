@@ -41,7 +41,7 @@ func TestReminderAfterRestoreOfLongOutage(t *testing.T) {
 		target := testTarget()
 		target.Remind = 6 * time.Hour
 
-		m.Restore("svc", Down, time.Now().Add(-41*24*time.Hour))
+		m.Restore("svc", Down, time.Now().Add(-41*24*time.Hour), "")
 		apply(m, target, fail())
 		m.Close()
 
