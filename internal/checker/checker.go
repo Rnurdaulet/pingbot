@@ -27,6 +27,17 @@ const (
 	CauseSSL     = "ssl"
 )
 
+// CauseOf derives the cause from a stored incident reason: the database keeps
+// only the text. Every certificate reason starts with sslReasonPrefix.
+func CauseOf(reason string) string {
+	if strings.HasPrefix(reason, sslReasonPrefix) {
+		return CauseSSL
+	}
+	return CauseLatency
+}
+
+const sslReasonPrefix = "ssl cert "
+
 type Result struct {
 	Status     Status
 	Latency    time.Duration
@@ -165,7 +176,7 @@ func (c *Checker) checkSSL(t config.Target, resp *http.Response) *sslResult {
 	if !notAfter.After(now) {
 		return &sslResult{
 			status: Fail,
-			err:    fmt.Sprintf("ssl cert expired (%s)", notAfter.UTC().Format("2006-01-02")),
+			err:    fmt.Sprintf(sslReasonPrefix+"expired (%s)", notAfter.UTC().Format("2006-01-02")),
 		}
 	}
 
@@ -176,12 +187,12 @@ func (c *Checker) checkSSL(t config.Target, resp *http.Response) *sslResult {
 		if days < 1 {
 			return &sslResult{
 				status: Slow,
-				err:    fmt.Sprintf("ssl cert expires in <1d (%s)", notAfter.UTC().Format("2006-01-02")),
+				err:    fmt.Sprintf(sslReasonPrefix+"expires in <1d (%s)", notAfter.UTC().Format("2006-01-02")),
 			}
 		}
 		return &sslResult{
 			status: Slow,
-			err:    fmt.Sprintf("ssl cert expires in %dd (%s)", days, notAfter.UTC().Format("2006-01-02")),
+			err:    fmt.Sprintf(sslReasonPrefix+"expires in %dd (%s)", days, notAfter.UTC().Format("2006-01-02")),
 		}
 	}
 	return nil

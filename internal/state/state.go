@@ -176,7 +176,7 @@ func (m *Manager) Close() {
 // Restore seeds a tracker before checks start.
 // Down keeps downSince, degraded keeps slowSince, up is healthy.
 // Any other status is ignored and the target stays unknown.
-func (m *Manager) Restore(target string, status Status, since time.Time) {
+func (m *Manager) Restore(target string, status Status, since time.Time, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -187,7 +187,14 @@ func (m *Manager) Restore(target string, status Status, since time.Time) {
 	}
 	// lastAlert = since: a target that has been down longer than remind_every
 	// gets a reminder on the first check after a restart.
-	m.targets[target] = &tracker{status: status, since: since, lastAlert: since}
+	tr := &tracker{status: status, since: since, lastAlert: since}
+	if status != Up {
+		tr.reason = reason
+	}
+	if status == Degraded {
+		tr.cause = checker.CauseOf(reason)
+	}
+	m.targets[target] = tr
 }
 
 // SetAlertKinds switches alert types on or off. Kinds not in the map stay on.
@@ -281,6 +288,9 @@ func (m *Manager) Apply(t config.Target, r checker.Result) {
 			if tr.slowCount >= t.FailThreshold {
 				m.transitionDegraded(t, tr, r, now)
 			}
+		case Degraded:
+			// Keep the text current: days left on a cert go down.
+			tr.reason, tr.cause = degradedReason(t, r), r.Cause
 		}
 
 	case checker.OK:

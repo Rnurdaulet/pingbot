@@ -317,7 +317,7 @@ func TestRestore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m, n, s := newTestManager()
 			target := testTarget()
-			m.Restore(target.Name, tt.status, tt.since)
+			m.Restore(target.Name, tt.status, tt.since, "")
 			apply(m, target, tt.results...)
 			m.Close()
 
@@ -350,7 +350,7 @@ func TestRestoredNeedsOkThreshold(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m, n, s := newTestManager()
 			target := testTarget()
-			m.Restore(target.Name, tt.status, time.Now().Add(-time.Hour))
+			m.Restore(target.Name, tt.status, time.Now().Add(-time.Hour), "")
 			apply(m, target, ok())
 			m.Close()
 
@@ -367,7 +367,7 @@ func TestRestoredNeedsOkThreshold(t *testing.T) {
 func TestRestoredUpDoesNotLookLikeStartup(t *testing.T) {
 	m, n, _ := newTestManager()
 	target := testTarget()
-	m.Restore(target.Name, Up, time.Now())
+	m.Restore(target.Name, Up, time.Now(), "")
 	apply(m, target, fail(), fail(), fail())
 	m.Close()
 
@@ -380,8 +380,8 @@ func TestRestoredUpDoesNotLookLikeStartup(t *testing.T) {
 func TestRestoreIgnoresOtherStatuses(t *testing.T) {
 	m, n, _ := newTestManager()
 	target := testTarget()
-	m.Restore(target.Name, Unknown, time.Now().Add(-time.Hour))
-	m.Restore(target.Name, "nope", time.Now())
+	m.Restore(target.Name, Unknown, time.Now().Add(-time.Hour), "")
+	m.Restore(target.Name, "nope", time.Now(), "")
 	apply(m, target, fail(), fail(), fail())
 	m.Close()
 
@@ -559,4 +559,34 @@ func TestSwitchedOffKindsAreNotSent(t *testing.T) {
 	if len(s.opened) != 1 {
 		t.Fatalf("a switched-off alert must still record the incident, got %v", s.opened)
 	}
+}
+
+func TestRestoredCertWarningKeepsItsCause(t *testing.T) {
+	stored := "ssl cert expires in 13d (2027-01-09)"
+	cert := checker.Result{Status: checker.Slow, Err: "ssl cert expires in 12d (2027-01-09)", Cause: checker.CauseSSL}
+
+	t.Run("reminder", func(t *testing.T) {
+		m, n, _ := newTestManager()
+		target := testTarget()
+		target.Remind = time.Hour
+		m.Restore(target.Name, Degraded, time.Now().Add(-7*time.Hour), stored)
+		apply(m, target, cert)
+		m.Close()
+		msgs := n.messages()
+		if len(msgs) != 1 || !strings.Contains(msgs[0], "still CERT EXPIRING") || !strings.Contains(msgs[0], "in 12d") {
+			t.Fatalf("want a cert reminder with the current days, got %q", msgs)
+		}
+	})
+
+	t.Run("recovery on the first checks", func(t *testing.T) {
+		m, n, _ := newTestManager()
+		target := testTarget()
+		m.Restore(target.Name, Degraded, time.Now().Add(-7*time.Hour), stored)
+		apply(m, target, ok(), ok())
+		m.Close()
+		msgs := n.messages()
+		if len(msgs) != 1 || !strings.Contains(msgs[0], "certificate renewed") {
+			t.Fatalf("want certificate renewed, got %q", msgs)
+		}
+	})
 }
