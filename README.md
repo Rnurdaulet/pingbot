@@ -60,6 +60,16 @@ Create the admin with it; more users can be added under Settings. Then:
 
 The UI has no external dependencies (no CDN, no build step) and uses relative URLs, so it works at the root of a domain or under a path prefix stripped by the proxy — see [deploy/nginx](deploy/nginx/nginx.conf) and [deploy/caddy](deploy/caddy/Caddyfile). Behind a proxy set `server.trust_proxy: true`. Turn the UI off with `server.ui: false`.
 
+## Monitor types
+
+- **HTTP(S)**: status code, optional keyword or JSON value check, latency and certificate expiry.
+- **TCP**: connects to `host:port` (databases, mail, SSH).
+- **Push**: for cron jobs and backups that can't be polled. The job calls `GET` or `POST /api/push/<token>` every `interval`; an interval without a call counts as a failed check, so `fail_threshold` missed intervals raise DOWN. `?status=down&msg=...` reports a failure right away. The push URL works with the web UI off; keep it secret.
+
+```bash
+0 3 * * * /usr/local/bin/backup.sh && curl -fsS https://pingbot.example.com/api/push/<token>
+```
+
 ## Config
 
 See [config.example.yaml](config.example.yaml). `${VAR}` expands from the environment.
@@ -70,6 +80,10 @@ See [config.example.yaml](config.example.yaml). `${VAR}` expands from the enviro
 | `expect_status` | `[200]` | |
 | `follow_redirects` | `true` | unset + 3xx in `expect_status` → `false` |
 | `interval` / `timeout` | `30s` / `5s` | |
+| `type` | `http` | `http`, `tcp` (`url: host:port`) or `push` (see below) |
+| `keyword` / `keyword_absent` | off | http: the body (first 1 MB) must contain the text; with `keyword_absent: true` it must not |
+| `json_path` / `json_value` | off | http: the JSON value at a dotted path (`data.items.0.state`) must equal `json_value` (compared as text); without `json_value` the path only has to exist |
+| `push_token` | — | push: the secret in `/api/push/<token>`, 16+ chars |
 | `max_latency_ms` | off | slower → `degraded` |
 | `ssl_warn_days` | `14` for https | cert within N days → `degraded`, expired → `down`; `0` = off |
 | `fail_threshold` / `ok_threshold` | `3` / `2` | anti-flap |

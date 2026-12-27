@@ -345,6 +345,7 @@ type targetSummary struct {
 	URL        string              `json:"url"`
 	Method     string              `json:"method"`
 	Source     string              `json:"source"`
+	Type       string              `json:"type"`
 	Overridden bool                `json:"overridden,omitempty"` // config target changed in the UI
 	Paused     bool                `json:"paused"`
 	Interval   string              `json:"interval"`
@@ -435,9 +436,10 @@ func (s *Server) summarize(e monitor.Entry, st *state.TargetState, now time.Time
 	t := e.Target
 	sum := targetSummary{
 		Name:       t.Name,
-		URL:        report.RedactURL(t.URL),
+		URL:        displayURL(t),
 		Method:     t.Method,
 		Source:     e.Source,
+		Type:       e.Target.Type,
 		Overridden: e.Override != nil,
 		Paused:     e.Paused,
 		Interval:   t.Interval.Std().String(),
@@ -539,10 +541,13 @@ func viewIncidents(rows []store.IncidentRow, now time.Time, only string) []incid
 func editableSpec(e monitor.Entry) config.Target {
 	t := e.Target
 	if e.Source == monitor.SourceConfig {
-		t.URL = report.RedactURL(t.URL)
+		t.URL = displayURL(t)
 		t.Headers = report.RedactHeaders(t.Headers)
 		if t.Body != "" {
 			t.Body = "(hidden)"
+		}
+		if t.PushToken != "" {
+			t.PushToken = "" // the secret stays in config.yaml
 		}
 	}
 	return t
@@ -909,4 +914,30 @@ func (s *Server) handlePutStatusPage(w http.ResponseWriter, r *http.Request, _ s
 		return
 	}
 	writeJSON(w, http.StatusOK, cfg)
+}
+
+// handlePush is the URL a push target's job calls. The token is the only
+// credential, so unknown tokens get a plain 404 and no detail.
+// ?status=down&msg=... reports a failure from the job itself.
+func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	down := strings.EqualFold(q.Get("status"), "down")
+	if _, err := s.mon.Push(r.PathValue("token"), down, q.Get("msg")); err != nil {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// displayURL is a target's address without secrets. TCP targets are a bare
+// host:port (nothing to hide); push targets have none.
+func displayURL(t config.Target) string {
+	switch t.Type {
+	case config.TypeTCP:
+		return t.URL
+	case config.TypePush:
+		return ""
+	}
+	return report.RedactURL(t.URL)
 }

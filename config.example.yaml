@@ -69,3 +69,26 @@ targets:
     body: '{"ok":true}'
     expect_status: [200, 201]
     interval: 2m
+
+  # The page must contain a text (or, with keyword_absent: true, must not).
+  - name: homepage
+    url: https://www.example.com
+    keyword: "Welcome"
+
+  # A value in a JSON response: dotted path, numbers index arrays.
+  - name: api-status-json
+    url: https://api.example.com/status
+    json_path: data.status      # "$.data.status" works too
+    json_value: ok              # compared as text; omit to only require the path
+
+  # Opens a TCP connection: databases, mail, SSH.
+  - name: postgres
+    type: tcp
+    url: db.internal:5432
+
+  # The job calls pingbot: GET or POST /api/push/<push_token> every interval.
+  # ?status=down&msg=... reports a failure. Silence for an interval is a failed check.
+  - name: nightly-backup
+    type: push
+    push_token: ${BACKUP_PUSH_TOKEN}   # 16+ chars of A-Z a-z 0-9 _ -
+    interval: 25h
