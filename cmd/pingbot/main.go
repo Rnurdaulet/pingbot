@@ -225,6 +225,7 @@ func restoreState(manager *state.Manager, targets []config.Target, db *store.Sto
 		}
 		since := row.UpdatedAt
 		var latest time.Time
+		reason := ""
 		found := false
 		for _, inc := range open {
 			if inc.Target != target.Name || inc.Kind != row.Status {
@@ -232,13 +233,14 @@ func restoreState(manager *state.Manager, targets []config.Target, db *store.Sto
 			}
 			if !found || inc.StartedAt.After(latest) {
 				latest = inc.StartedAt
+				reason = inc.Reason
 				found = true
 			}
 		}
 		if found {
 			since = latest
 		}
-		manager.Restore(target.Name, state.Status(row.Status), since)
+		manager.Restore(target.Name, state.Status(row.Status), since, reason)
 	}
 }
 
